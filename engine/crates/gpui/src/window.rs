@@ -1315,7 +1315,11 @@ pub struct Window {
     /// a given rem size.
     rem_size_override_stack: SmallVec<[Pixels; 8]>,
     pub(crate) viewport_size: Size<Pixels>,
-    layout_engine: Option<TaffyLayoutEngine>,
+    pub(crate) layout_engine: Option<TaffyLayoutEngine>,
+    /// Where in the element tree layout is being requested, outermost first.
+    layout_path: Vec<LayoutPathEntry>,
+    /// Roots without an id laid out this frame, to tell them apart.
+    layout_roots: u32,
     pub(crate) collecting_inline: bool,
     pub(crate) current_inline_fragments: Option<Arc<[Bounds<Pixels>]>>,
     pub(crate) root: Option<AnyView>,
@@ -2073,6 +2077,8 @@ impl Window {
             rem_size_override_stack: SmallVec::new(),
             viewport_size: content_size,
             layout_engine: Some(TaffyLayoutEngine::new()),
+            layout_path: Vec::new(),
+            layout_roots: 0,
             collecting_inline: false,
             current_inline_fragments: None,
             root: None,
@@ -3302,6 +3308,8 @@ impl Window {
         }
 
         self.layout_engine.as_mut().unwrap().clear();
+        self.layout_path.clear();
+        self.layout_roots = 0;
         self.text_system().finish_frame();
         self.next_frame.finish(&mut self.rendered_frame);
 
@@ -5271,12 +5279,56 @@ impl Window {
         let rem_size = self.rem_size();
         let scale_factor = self.scale_factor();
 
+        let key = self.next_layout_key();
         self.layout_engine.as_mut().unwrap().request_layout(
             style,
             rem_size,
             scale_factor,
             &cx.layout_id_buffer,
+            key,
         )
+    }
+
+    /// An element starts requesting its layout. Its children's requests come before the end.
+    pub(crate) fn enter_layout(&mut self, id: Option<&ElementId>) {
+        let key = match self.layout_path.last_mut() {
+            Some(parent) => {
+                let ix = parent.children;
+                parent.children += 1;
+                match id {
+                    // By id among its siblings, so rows keep their nodes when one is inserted.
+                    Some(id) => layout_hash(&(parent.key, id)),
+                    None => layout_hash(&(parent.key, ix)),
+                }
+            }
+            None => {
+                // Laid out on its own, often while painting, under the ids it's drawn within.
+                let root = if id.is_none() {
+                    self.layout_roots += 1;
+                    self.layout_roots
+                } else {
+                    0
+                };
+                layout_hash(&(&self.element_id_stack[..], root))
+            }
+        };
+        self.layout_path.push(LayoutPathEntry {
+            key,
+            children: 0,
+            requests: 0,
+        });
+    }
+
+    pub(crate) fn exit_layout(&mut self) {
+        self.layout_path.pop();
+    }
+
+    /// The key for this layout request. An element may make several, as inline divs do.
+    fn next_layout_key(&mut self) -> Option<u64> {
+        let entry = self.layout_path.last_mut()?;
+        let request = entry.requests;
+        entry.requests += 1;
+        Some(layout_hash(&(entry.key, request)))
     }
 
     /// Add a node to the layout tree for the current frame. Instead of taking a `Style` and children,
@@ -5296,10 +5348,11 @@ impl Window {
 
         let rem_size = self.rem_size();
         let scale_factor = self.scale_factor();
+        let key = self.next_layout_key();
         self.layout_engine
             .as_mut()
             .unwrap()
-            .request_measured_layout(style, rem_size, scale_factor, measure)
+            .request_measured_layout(style, rem_size, scale_factor, measure, key)
     }
 
     /// Compute the layout for the given id within the given available space.
@@ -9704,5 +9757,201 @@ mod tests {
             assert_eq!(renders.get(), initial_renders);
             assert_eq!(paints.get(), initial_paints);
         }
+    }
+}
+
+/// One level of the element tree while layout is being requested.
+struct LayoutPathEntry {
+    /// Made from its parent's key and its id, or its place among its siblings.
+    key: u64,
+    children: u32,
+    requests: u32,
+}
+
+fn layout_hash(value: &impl std::hash::Hash) -> u64 {
+    use std::hash::Hasher as _;
+    let mut hasher = collections::FxHasher::default();
+    value.hash(&mut hasher);
+    hasher.finish()
+}
+
+#[cfg(test)]
+mod layout_keeping_tests {
+    use crate::{
+        self as gpui, Bounds, Context, IntoElement, LayoutDirection, ParentElement, Pixels, Point,
+        Render, Styled, StyledText, TestAppContext, TextLayout, Window, WindowHandle, div,
+        prelude::*, px,
+    };
+
+    use std::{cell::RefCell, rc::Rc};
+
+    struct Rows {
+        rows: Vec<(usize, String)>,
+        width: f32,
+        direction: LayoutDirection,
+        layouts: Vec<(usize, TextLayout)>,
+        row_bounds: Rc<RefCell<Vec<Bounds<Pixels>>>>,
+    }
+
+    impl Render for Rows {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            self.layouts.clear();
+            let mut column = div().flex().flex_col().w(px(self.width));
+            column.style().direction = Some(self.direction);
+            for (id, text) in &self.rows {
+                let text = StyledText::new(text.clone());
+                let row = div().id(*id).p_2();
+                // Flex text is measured on its own; block text becomes part of a paragraph.
+                column = column.child(if id % 2 == 0 {
+                    self.layouts.push((*id, text.layout().clone()));
+                    row.flex().child(text)
+                } else {
+                    row.child(text)
+                });
+            }
+            let row_bounds = self.row_bounds.clone();
+            column.on_children_prepainted(move |bounds, _, _| {
+                *row_bounds.borrow_mut() = bounds;
+            })
+        }
+    }
+
+    fn open(cx: &mut TestAppContext) -> WindowHandle<Rows> {
+        let window = cx.add_window(|_, _| Rows {
+            rows: (0..5)
+                .map(|id| (id, format!("row {id} with several words that can wrap")))
+                .collect(),
+            width: 400.,
+            direction: LayoutDirection::LeftToRight,
+            layouts: Vec::new(),
+            row_bounds: Rc::default(),
+        });
+        cx.run_until_parked();
+        window
+    }
+
+    /// Each row's bounds, then each flex text's bounds and the place of its last character.
+    type Snapshot = (
+        Vec<Bounds<Pixels>>,
+        Vec<(usize, Bounds<Pixels>, Option<Point<Pixels>>)>,
+    );
+
+    /// Changes the view and draws it. Returns where each text went and how many nodes were kept.
+    fn draw(
+        window: WindowHandle<Rows>,
+        cx: &mut TestAppContext,
+        fresh: bool,
+        change: impl FnOnce(&mut Rows),
+    ) -> (Snapshot, usize) {
+        window
+            .update(cx, |rows, window, cx| {
+                change(rows);
+                let engine = window.layout_engine.as_mut().unwrap();
+                engine.set_fresh(fresh);
+                engine.nodes_kept = 0;
+                cx.notify();
+            })
+            .unwrap();
+        cx.run_until_parked();
+        window
+            .update(cx, |rows, window, _| {
+                let texts = rows
+                    .layouts
+                    .iter()
+                    .map(|(id, layout)| {
+                        let end = layout.position_for_index(layout.len());
+                        (*id, layout.bounds(), end)
+                    })
+                    .collect();
+                let rows = rows.row_bounds.borrow().clone();
+                (
+                    (rows, texts),
+                    window.layout_engine.as_ref().unwrap().nodes_kept,
+                )
+            })
+            .unwrap()
+    }
+
+    /// Applies the same changes to a window that keeps nodes and one that doesn't.
+    fn assert_same_as_fresh(cx: &mut TestAppContext, changes: &[fn(&mut Rows)]) {
+        let kept = open(cx);
+        let fresh = open(cx);
+        for change in changes {
+            let (kept, _) = draw(kept, cx, false, change);
+            let (fresh, _) = draw(fresh, cx, true, change);
+            assert_eq!(kept, fresh);
+        }
+    }
+
+    #[gpui::test]
+    fn unchanged_nodes_are_kept(cx: &mut TestAppContext) {
+        let window = open(cx);
+        let (_, kept) = draw(window, cx, false, |_| {});
+        assert!(kept >= 11, "kept {kept}");
+        let (_, kept) = draw(window, cx, true, |_| {});
+        assert_eq!(kept, 0);
+    }
+
+    #[gpui::test]
+    fn rows_with_ids_are_kept_when_one_is_inserted_above(cx: &mut TestAppContext) {
+        let window = open(cx);
+        draw(window, cx, false, |_| {});
+        let (_, kept) = draw(window, cx, false, |rows| {
+            rows.rows.insert(0, (99, "new".into()))
+        });
+        assert!(kept >= 11, "kept {kept}");
+    }
+
+    #[gpui::test]
+    fn changed_text_is_laid_out_again(cx: &mut TestAppContext) {
+        assert_same_as_fresh(
+            cx,
+            &[
+                |_| {},
+                |rows| rows.rows[1].1 = "much longer text ".repeat(20),
+                |rows| rows.rows[1].1 = "short".into(),
+            ],
+        );
+    }
+
+    #[gpui::test]
+    fn inserting_removing_and_reordering_match_fresh(cx: &mut TestAppContext) {
+        assert_same_as_fresh(
+            cx,
+            &[
+                |rows| rows.rows.insert(0, (99, "new row".into())),
+                |rows| rows.rows.reverse(),
+                |rows| drop(rows.rows.remove(2)),
+                |rows| rows.rows.clear(),
+                |rows| rows.rows.push((3, "back again".into())),
+            ],
+        );
+    }
+
+    #[gpui::test]
+    fn resizing_there_and_back_matches_fresh(cx: &mut TestAppContext) {
+        assert_same_as_fresh(
+            cx,
+            &[
+                |rows| rows.width = 90.,
+                |rows| rows.width = 400.,
+                |_| {},
+                |rows| rows.width = 90.,
+                |_| {},
+            ],
+        );
+    }
+
+    #[gpui::test]
+    fn changing_direction_matches_fresh(cx: &mut TestAppContext) {
+        assert_same_as_fresh(
+            cx,
+            &[
+                |rows| rows.direction = LayoutDirection::RightToLeft,
+                |_| {},
+                |rows| rows.rows[0].1 = "مرحبا hello".into(),
+                |rows| rows.direction = LayoutDirection::LeftToRight,
+            ],
+        );
     }
 }

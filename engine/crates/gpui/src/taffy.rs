@@ -61,8 +61,9 @@ struct DirectionMetadata {
 ///
 /// Window code creates one node per element with [`Self::request_layout`] or
 /// [`Self::request_measured_layout`], then calls [`Self::compute_layout`] on the root and
-/// [`Self::layout_bounds`] to read each node's position. The engine is cleared at the end of each
-/// frame, so a [`LayoutId`] is valid only in the frame that created it.
+/// [`Self::layout_bounds`] to read each node's position. Nodes are kept between frames for elements
+/// that ask for layout again under the same key, so unchanged subtrees use Taffy's cache. A
+/// [`LayoutId`] is still valid only in the frame that returned it.
 pub struct TaffyLayoutEngine {
     taffy: TaffyTree<NodeContext>,
     absolute_layout_bounds: FxHashMap<LayoutId, Bounds<Pixels>>,
@@ -75,7 +76,29 @@ pub struct TaffyLayoutEngine {
     display_and_position: FxHashMap<LayoutId, (Display, Position)>,
     directions: FxHashMap<LayoutId, DirectionMetadata>,
     layout_bounds_scratch_space: Vec<LayoutId>,
+    /// Last frame's nodes, by the key their element asked for layout under.
+    by_key: FxHashMap<u64, NodeId>,
+    next_by_key: FxHashMap<u64, NodeId>,
+    /// Nodes requested this frame. Other nodes in `alive` are removed when it ends.
+    used: FxHashSet<NodeId>,
+    alive: Vec<NodeId>,
+    /// Every question a measured node was asked since it was last laid out from scratch, in
+    /// order, with its answers. Measuring also leaves text its lines to paint, so the order
+    /// matters.
+    last_asked: FxHashMap<NodeId, Vec<Asked>>,
+    /// Kept measured nodes already asked again this frame.
+    checked: FxHashSet<NodeId>,
+    /// The space each root was last laid out in, across frames.
+    root_spaces: FxHashMap<NodeId, Size<AvailableSpace>>,
+    /// `GPUI_LAYOUT_CHECK=1`: compare every layout with one made from scratch.
+    check: bool,
+    /// `GPUI_LAYOUT_FRESH=1`: keep nothing between frames.
+    fresh: bool,
+    #[cfg(test)]
+    pub(crate) nodes_kept: usize,
 }
+
+type Asked = (Size<Option<Pixels>>, Size<AvailableSpace>, Size<Pixels>);
 
 const EXPECT_MESSAGE: &str = "we should avoid taffy layout errors by construction if possible";
 
@@ -95,14 +118,42 @@ impl TaffyLayoutEngine {
             display_and_position: FxHashMap::default(),
             directions: FxHashMap::default(),
             layout_bounds_scratch_space: Vec::new(),
+            by_key: FxHashMap::default(),
+            next_by_key: FxHashMap::default(),
+            used: FxHashSet::default(),
+            alive: Vec::new(),
+            last_asked: FxHashMap::default(),
+            checked: FxHashSet::default(),
+            root_spaces: FxHashMap::default(),
+            check: std::env::var("GPUI_LAYOUT_CHECK").is_ok_and(|v| v == "1"),
+            fresh: std::env::var("GPUI_LAYOUT_FRESH").is_ok_and(|v| v == "1"),
+            #[cfg(test)]
+            nodes_kept: 0,
         }
     }
 
-    /// Removes every node and cached result, so the engine can start a new frame.
+    /// Ends the frame: removes nodes it didn't request and its cached results.
     ///
     /// Any [`LayoutId`] from before the call is invalid afterwards.
     pub fn clear(&mut self) {
-        self.taffy.clear();
+        for node in std::mem::take(&mut self.alive) {
+            if self.used.contains(&node) {
+                continue;
+            }
+            // Detach surviving children first, or removing this node would clear the parent of
+            // a child wherever it is now.
+            for child in self.taffy.children(node).expect(EXPECT_MESSAGE) {
+                if self.used.contains(&child) {
+                    self.taffy.remove_child(node, child).expect(EXPECT_MESSAGE);
+                }
+            }
+            self.taffy.remove(node).expect(EXPECT_MESSAGE);
+            self.last_asked.remove(&node);
+            self.root_spaces.remove(&node);
+        }
+        self.alive.extend(self.used.drain());
+        self.by_key = std::mem::take(&mut self.next_by_key);
+        self.checked.clear();
         self.absolute_layout_bounds.clear();
         self.absolute_outer_origins.clear();
         self.computed_available_spaces.clear();
@@ -111,6 +162,49 @@ impl TaffyLayoutEngine {
         self.inline_fragments.clear();
         self.display_and_position.clear();
         self.directions.clear();
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_fresh(&mut self, fresh: bool) {
+        self.fresh = fresh;
+    }
+
+    /// Last frame's node for `key`, if it is the same kind and not taken yet this frame.
+    fn reuse(&mut self, key: Option<u64>, measured: bool) -> Option<NodeId> {
+        if self.fresh {
+            return None;
+        }
+        let key = key?;
+        let node = *self.by_key.get(&key)?;
+        if self.used.contains(&node)
+            || self.next_by_key.contains_key(&key)
+            || self.taffy.get_node_context(node).is_some() != measured
+        {
+            return None;
+        }
+        self.used.insert(node);
+        self.next_by_key.insert(key, node);
+        #[cfg(test)]
+        {
+            self.nodes_kept += 1;
+        }
+        Some(node)
+    }
+
+    fn adopt(&mut self, key: Option<u64>, node: NodeId) {
+        self.used.insert(node);
+        if let Some(key) = key {
+            self.next_by_key.entry(key).or_insert(node);
+        }
+    }
+
+    fn set_style_if_changed(&mut self, node: NodeId, mut style: taffy::Style) {
+        let current = self.taffy.style(node).expect(EXPECT_MESSAGE);
+        // `resolve_directions` owns this field, and sets it before every layout.
+        style.direction = current.direction;
+        if *current != style {
+            self.taffy.set_style(node, style).expect(EXPECT_MESSAGE);
+        }
     }
 
     /// Adds a node styled by `style`, with `children` as its child nodes, and returns its id.
@@ -123,21 +217,27 @@ impl TaffyLayoutEngine {
         rem_size: Pixels,
         scale_factor: f32,
         children: &[LayoutId],
+        key: Option<u64>,
     ) -> LayoutId {
         let taffy_style = style.to_taffy(rem_size, scale_factor);
+        let children = LayoutId::to_taffy_slice(children);
 
-        let node_id = if children.is_empty() {
-            self.taffy
-                .new_leaf(taffy_style)
-                .expect(EXPECT_MESSAGE)
-                .into()
+        let node = if let Some(node) = self.reuse(key, false) {
+            self.set_style_if_changed(node, taffy_style);
+            node
         } else {
-            self.taffy
-                // This is safe because LayoutId is repr(transparent) to taffy::tree::NodeId.
-                .new_with_children(taffy_style, LayoutId::to_taffy_slice(children))
-                .expect(EXPECT_MESSAGE)
-                .into()
+            let node = self.taffy.new_leaf(taffy_style).expect(EXPECT_MESSAGE);
+            self.adopt(key, node);
+            node
         };
+        // `set_children` rather than `new_with_children`, which would leave a kept child listed
+        // under its old parent too.
+        if self.taffy.children(node).expect(EXPECT_MESSAGE) != children {
+            self.taffy
+                .set_children(node, children)
+                .expect(EXPECT_MESSAGE);
+        }
+        let node_id = node.into();
 
         self.record_style(node_id, &style);
 
@@ -162,23 +262,43 @@ impl TaffyLayoutEngine {
             &mut App,
         ) -> Size<Pixels>
         + 'static,
+        key: Option<u64>,
     ) -> LayoutId {
         let taffy_style = style.to_taffy(rem_size, scale_factor);
         let measure = Box::new(measure) as Box<MeasureFn>;
         #[cfg(feature = "stacker")]
         let measure = StackSafe::new(measure);
 
-        let node_id = self
-            .taffy
-            .new_leaf_with_context(
-                taffy_style,
-                NodeContext {
-                    measure,
-                    unicode_bidi: style.effective_unicode_bidi(),
-                },
-            )
-            .expect(EXPECT_MESSAGE)
-            .into();
+        let unicode_bidi = style.effective_unicode_bidi();
+        let node = if let Some(node) = self.reuse(key, true) {
+            self.set_style_if_changed(node, taffy_style);
+            let context = self
+                .taffy
+                .get_node_context_mut(node)
+                .expect("reuse checked that the node is measured");
+            // Not marked dirty: asking it again before layout finds out whether it changed.
+            context.measure = measure;
+            let bidi_changed = context.unicode_bidi != unicode_bidi;
+            context.unicode_bidi = unicode_bidi;
+            if bidi_changed {
+                self.taffy.mark_dirty(node).expect(EXPECT_MESSAGE);
+            }
+            node
+        } else {
+            let node = self
+                .taffy
+                .new_leaf_with_context(
+                    taffy_style,
+                    NodeContext {
+                        measure,
+                        unicode_bidi,
+                    },
+                )
+                .expect(EXPECT_MESSAGE);
+            self.adopt(key, node);
+            node
+        };
+        let node_id = node.into();
         self.record_style(node_id, &style);
 
         node_id
@@ -383,7 +503,8 @@ impl TaffyLayoutEngine {
         if !stretch_width && !stretch_height {
             return;
         }
-        let mut style = style.clone();
+        let before = style.clone();
+        let mut style = before.clone();
         if stretch_width {
             style.size.width =
                 taffy::style::Dimension::length(round_to_device_pixel(size.width.0, scale_factor));
@@ -392,7 +513,9 @@ impl TaffyLayoutEngine {
             style.size.height =
                 taffy::style::Dimension::length(round_to_device_pixel(size.height.0, scale_factor));
         }
-        self.taffy.set_style(id.0, style).expect(EXPECT_MESSAGE);
+        if style != before {
+            self.taffy.set_style(id.0, style).expect(EXPECT_MESSAGE);
+        }
     }
 
     // Used to understand performance
@@ -515,7 +638,141 @@ impl TaffyLayoutEngine {
         window: &mut Window,
         cx: &mut App,
     ) {
+        // A root that was a child last frame must not be positioned from its old parent.
+        if let Some(parent) = self.taffy.parent(id.0)
+            && !self.used.contains(&parent)
+        {
+            self.taffy.remove_child(parent, id.0).expect(EXPECT_MESSAGE);
+        }
+
         let scale_factor = window.scale_factor();
+        let nodes = self.subtree(id.0);
+        let space_changed = self.root_spaces.insert(id.0, available_space) != Some(available_space);
+        let mut dirty = FxHashSet::default();
+        for &node in &nodes {
+            if self.taffy.get_node_context(node).is_none() {
+                continue;
+            }
+            let unchecked = self.checked.insert(node);
+            let unchanged = !space_changed
+                && !self.taffy.dirty(node).expect(EXPECT_MESSAGE)
+                && (!unchecked || self.answers_match(node, window, cx));
+            if !unchanged {
+                self.taffy.mark_dirty(node).expect(EXPECT_MESSAGE);
+                dirty.insert(node);
+            }
+        }
+
+        // A kept node asked something new would be left with the lines of that question, not of
+        // its final size. Lay such nodes out from scratch, so they're asked everything in order.
+        loop {
+            let asked = self.run_layout(id, available_space, scale_factor, window, cx);
+            let mut again = false;
+            for (node, calls) in asked {
+                if dirty.insert(node) {
+                    self.taffy.mark_dirty(node).expect(EXPECT_MESSAGE);
+                    again = true;
+                } else {
+                    self.last_asked.insert(node, calls);
+                }
+            }
+            if !again {
+                break;
+            }
+            // Nodes laid out in this pass start over too, to record their questions once.
+            for node in &dirty {
+                self.taffy.mark_dirty(*node).expect(EXPECT_MESSAGE);
+            }
+        }
+
+        if self.check {
+            self.check_against_fresh(id, &nodes, available_space, scale_factor, window, cx);
+        }
+    }
+
+    /// `root` and everything under it.
+    fn subtree(&self, root: NodeId) -> Vec<NodeId> {
+        let mut nodes = vec![root];
+        let mut ix = 0;
+        while ix < nodes.len() {
+            for child in 0..self.taffy.child_count(nodes[ix]) {
+                nodes.push(
+                    self.taffy
+                        .child_at_index(nodes[ix], child)
+                        .expect(EXPECT_MESSAGE),
+                );
+            }
+            ix += 1;
+        }
+        nodes
+    }
+
+    /// Asks a kept node everything it was asked before, and whether it answers the same.
+    fn answers_match(&mut self, node: NodeId, window: &mut Window, cx: &mut App) -> bool {
+        let Some(calls) = self.last_asked.get(&node) else {
+            return false;
+        };
+        let direction = self.taffy.style(node).expect(EXPECT_MESSAGE).direction;
+        let Some(context) = self.taffy.get_node_context_mut(node) else {
+            return false;
+        };
+        calls.iter().all(|(known, space, answer)| {
+            measure_node(context, direction, *known, *space, window, cx) == *answer
+        })
+    }
+
+    /// Compares kept layouts with ones made from scratch, for `GPUI_LAYOUT_CHECK=1`.
+    fn check_against_fresh(
+        &mut self,
+        root: LayoutId,
+        nodes: &[NodeId],
+        available_space: Size<AvailableSpace>,
+        scale_factor: f32,
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        let kept: Vec<taffy::Layout> = nodes
+            .iter()
+            .map(|node| *self.taffy.layout(*node).expect(EXPECT_MESSAGE))
+            .collect();
+        for node in nodes {
+            self.taffy.mark_dirty(*node).expect(EXPECT_MESSAGE);
+        }
+        let asked = self.run_layout(root, available_space, scale_factor, window, cx);
+        self.last_asked.extend(asked);
+
+        let close = |a: f32, b: f32| (a - b).abs() < 0.01;
+        let wrong = nodes
+            .iter()
+            .zip(&kept)
+            .filter(|(node, kept)| {
+                let fresh = self.taffy.layout(**node).expect(EXPECT_MESSAGE);
+                !(close(fresh.location.x, kept.location.x)
+                    && close(fresh.location.y, kept.location.y)
+                    && close(fresh.size.width, kept.size.width)
+                    && close(fresh.size.height, kept.size.height))
+            })
+            .count();
+        if wrong > 0 {
+            log::warn!(
+                "layout check: {wrong} of {} nodes differ from a fresh layout",
+                nodes.len()
+            );
+            #[cfg(test)]
+            panic!("{wrong} nodes differ from a fresh layout");
+        }
+    }
+
+    /// Runs Taffy on `id`, and returns what the measured nodes were asked.
+    fn run_layout(
+        &mut self,
+        id: LayoutId,
+        available_space: Size<AvailableSpace>,
+        scale_factor: f32,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> FxHashMap<NodeId, Vec<Asked>> {
+        let mut asked: FxHashMap<NodeId, Vec<Asked>> = FxHashMap::default();
 
         let transform = |v: AvailableSpace| match v {
             AvailableSpace::Definite(pixels) => {
@@ -533,7 +790,7 @@ impl TaffyLayoutEngine {
             .compute_layout_with_measure(
                 id.into(),
                 available_space.into(),
-                |known_dimensions, available_space, _id, node_context, style| {
+                |known_dimensions, available_space, node_id, node_context, style| {
                     let Some(node_context) = node_context else {
                         return taffy::geometry::Size::default();
                     };
@@ -556,25 +813,26 @@ impl TaffyLayoutEngine {
                         untransform(available_space.height),
                     );
 
-                    let resolved_direction = match style.direction {
-                        taffy::style::Direction::Ltr => ResolvedDirection::LeftToRight,
-                        taffy::style::Direction::Rtl => ResolvedDirection::RightToLeft,
-                    };
-                    let previous_direction =
-                        std::mem::replace(&mut window.measurement_direction, resolved_direction);
-                    let previous_unicode_bidi = std::mem::replace(
-                        &mut window.measurement_unicode_bidi,
-                        node_context.unicode_bidi,
+                    let measured_size = measure_node(
+                        node_context,
+                        style.direction,
+                        known_dimensions,
+                        available_space,
+                        window,
+                        cx,
                     );
-                    let measured_size: Size<Pixels> =
-                        (node_context.measure)(known_dimensions, available_space, window, cx);
-                    window.measurement_direction = previous_direction;
-                    window.measurement_unicode_bidi = previous_unicode_bidi;
+                    asked.entry(node_id).or_default().push((
+                        known_dimensions,
+                        available_space,
+                        measured_size,
+                    ));
 
                     snap_measured_size_to_device_pixels(measured_size, scale_factor).into()
                 },
             )
             .expect(EXPECT_MESSAGE);
+
+        asked
     }
 
     // Pixel snapping
@@ -753,6 +1011,29 @@ impl From<LayoutId> for NodeId {
     fn from(layout_id: LayoutId) -> NodeId {
         layout_id.0
     }
+}
+
+/// Measures a node with its own text direction set on the window.
+fn measure_node(
+    context: &mut NodeContext,
+    direction: taffy::style::Direction,
+    known_dimensions: Size<Option<Pixels>>,
+    available_space: Size<AvailableSpace>,
+    window: &mut Window,
+    cx: &mut App,
+) -> Size<Pixels> {
+    let resolved_direction = match direction {
+        taffy::style::Direction::Ltr => ResolvedDirection::LeftToRight,
+        taffy::style::Direction::Rtl => ResolvedDirection::RightToLeft,
+    };
+    let previous_direction =
+        std::mem::replace(&mut window.measurement_direction, resolved_direction);
+    let previous_unicode_bidi =
+        std::mem::replace(&mut window.measurement_unicode_bidi, context.unicode_bidi);
+    let measured_size = (context.measure)(known_dimensions, available_space, window, cx);
+    window.measurement_direction = previous_direction;
+    window.measurement_unicode_bidi = previous_unicode_bidi;
+    measured_size
 }
 
 fn snap_measured_size_to_device_pixels(size: Size<Pixels>, scale_factor: f32) -> Size<f32> {
@@ -1191,18 +1472,21 @@ mod tests {
             px(16.0),
             1.0,
             &[],
+            None,
         );
         let rtl_child = engine.request_layout(
             direction_style(LayoutDirection::RightToLeft),
             px(16.0),
             1.0,
             &[inherited_grandchild],
+            None,
         );
         let root = engine.request_layout(
             direction_style(LayoutDirection::Inherit),
             px(16.0),
             1.0,
             &[rtl_child],
+            None,
         );
 
         let _ = engine.resolve_directions(root, ResolvedDirection::LeftToRight);
@@ -1233,6 +1517,7 @@ mod tests {
             px(16.0),
             1.0,
             &[],
+            None,
         );
         engine.set_direction_text(neutral, "123 …".into());
         let arabic = engine.request_layout(
@@ -1240,6 +1525,7 @@ mod tests {
             px(16.0),
             1.0,
             &[],
+            None,
         );
         engine.set_direction_text(arabic, "مرحبا".into());
         let root = engine.request_layout(
@@ -1247,6 +1533,7 @@ mod tests {
             px(16.0),
             1.0,
             &[neutral, arabic],
+            None,
         );
 
         let _ = engine.resolve_directions(root, ResolvedDirection::LeftToRight);
@@ -1269,6 +1556,7 @@ mod tests {
             px(16.0),
             1.0,
             &[],
+            None,
         );
         engine.set_direction_text(explicit_child, "مرحبا".into());
         let root = engine.request_layout(
@@ -1276,6 +1564,7 @@ mod tests {
             px(16.0),
             1.0,
             &[explicit_child],
+            None,
         );
 
         let _ = engine.resolve_directions(root, ResolvedDirection::LeftToRight);
@@ -1298,12 +1587,14 @@ mod tests {
             px(16.0),
             1.0,
             &[],
+            None,
         );
         let root = engine.request_layout(
             direction_style(LayoutDirection::Auto),
             px(16.0),
             1.0,
             &[text],
+            None,
         );
         engine.set_direction_text(text, "English".into());
         let _ = engine.resolve_directions(root, ResolvedDirection::LeftToRight);

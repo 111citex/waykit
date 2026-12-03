@@ -637,6 +637,8 @@ impl<E: Element> Drawable<E> {
                     inspector_id = None;
                 }
 
+                window.enter_layout(global_id.as_ref().and_then(|id| id.0.last()));
+
                 #[cfg(all(
                     feature = "hot-patching",
                     debug_assertions,
@@ -661,6 +663,8 @@ impl<E: Element> Drawable<E> {
                     window,
                     cx,
                 );
+
+                window.exit_layout();
 
                 if global_id.is_some() {
                     window.element_id_stack.pop();

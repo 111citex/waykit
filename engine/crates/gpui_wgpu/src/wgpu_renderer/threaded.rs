@@ -51,6 +51,47 @@ struct Shared {
     atlas_reset_wanted: AtomicBool,
 }
 
+impl Shared {
+    /// Runs `present` on `frame`, or gives it back if it was painted before the surface changed.
+    fn present<F>(&self, generation: u64, frame: F, present: impl FnOnce(F)) -> Result<(), F> {
+        let _surface = self.surface.lock();
+        if generation != self.surface_generation.load(Ordering::Acquire) {
+            return Err(frame);
+        }
+        present(frame);
+        self.presented.store(true, Ordering::Release);
+        Ok(())
+    }
+
+    fn post(&self, mailbox: &FrameMailbox<FramePacket>, mut frame: FramePacket) {
+        frame.surface_generation = self.surface_generation.load(Ordering::Acquire);
+        frame.device_generation = self.device_generation.load(Ordering::Acquire);
+        frame.number = self.posted.fetch_add(1, Ordering::AcqRel) + 1;
+        self.frame_failed.store(false, Ordering::Release);
+        mailbox.post(frame, |older, newer| {
+            if older.device_generation == newer.device_generation {
+                newer.atlas.take_uploads_from(&mut older.atlas);
+            }
+            older.reset();
+        });
+    }
+
+    fn invalidate_frames(&self) {
+        let _surface = self.surface.lock();
+        self.surface_generation.fetch_add(1, Ordering::AcqRel);
+    }
+
+    fn frame_in_flight(&self) -> bool {
+        // Asked for first, so a frame finishing in between can't be missed.
+        self.wake_when_finished.store(true, Ordering::SeqCst);
+        let in_flight = self.finished.load(Ordering::SeqCst) < self.posted.load(Ordering::SeqCst);
+        if !in_flight {
+            self.wake_when_finished.store(false, Ordering::SeqCst);
+        }
+        in_flight
+    }
+}
+
 /// What the renderer needs to know about the frame it's drawing for another thread.
 pub(super) struct ThreadedFrame {
     shared: Arc<Shared>,
@@ -59,13 +100,11 @@ pub(super) struct ThreadedFrame {
 
 impl ThreadedFrame {
     pub(super) fn present(&self, frame: wgpu::SurfaceTexture) -> Result<(), wgpu::SurfaceTexture> {
-        let _surface = self.shared.surface.lock();
-        if self.surface_generation != self.shared.surface_generation.load(Ordering::Acquire) {
-            return Err(frame);
-        }
-        frame.present();
-        self.shared.presented.store(true, Ordering::Release);
-        Ok(())
+        self.shared.present(
+            self.surface_generation,
+            frame,
+            wgpu::SurfaceTexture::present,
+        )
     }
 
     /// Tiles are handed out by the main thread, so that's where the atlas is emptied.
@@ -139,7 +178,13 @@ impl ThreadedRenderer {
             Some(
                 std::thread::Builder::new()
                     .name("gpui-render".into())
-                    .spawn(move || render_thread(&renderer, &shared, &mailbox, &wake))?,
+                    .spawn(move || {
+                        render_thread(&shared, &mailbox, &wake, |frame| {
+                            let mut renderer = renderer.lock();
+                            let presented = renderer.draw_packet(frame, &shared);
+                            (presented, renderer.needs_redraw())
+                        })
+                    })?,
             )
         } else {
             None
@@ -179,16 +224,7 @@ impl ThreadedRenderer {
         let mut frame = self.mailbox.take_spare().unwrap_or_default();
         scene.copy_for_rendering(&mut frame.scene);
         self.atlas.capture_frame(&mut frame.atlas);
-        frame.surface_generation = self.shared.surface_generation.load(Ordering::Acquire);
-        frame.device_generation = self.shared.device_generation.load(Ordering::Acquire);
-        frame.number = self.shared.posted.fetch_add(1, Ordering::AcqRel) + 1;
-        self.shared.frame_failed.store(false, Ordering::Release);
-        self.mailbox.post(frame, |older, newer| {
-            if older.device_generation == newer.device_generation {
-                newer.atlas.take_uploads_from(&mut older.atlas);
-            }
-            older.reset();
-        });
+        self.shared.post(&self.mailbox, frame);
         true
     }
 
@@ -205,16 +241,7 @@ impl ThreadedRenderer {
 
     /// Whether a frame is still on its way to the screen. If so, `wake` is called once it isn't.
     pub fn frame_in_flight(&self) -> bool {
-        // Asked for first, so a frame finishing in between can't be missed.
-        self.shared.wake_when_finished.store(true, Ordering::SeqCst);
-        let in_flight =
-            self.shared.finished.load(Ordering::SeqCst) < self.shared.posted.load(Ordering::SeqCst);
-        if !in_flight {
-            self.shared
-                .wake_when_finished
-                .store(false, Ordering::SeqCst);
-        }
-        in_flight
+        self.shared.frame_in_flight()
     }
 
     /// Whether any frame reached the screen since the start or [`Self::discard_frames`].
@@ -240,10 +267,7 @@ impl ThreadedRenderer {
 
     /// Frames painted so far won't be presented from here on.
     pub fn invalidate_frames(&self) {
-        let _surface = self.shared.surface.lock();
-        self.shared
-            .surface_generation
-            .fetch_add(1, Ordering::AcqRel);
+        self.shared.invalidate_frames();
     }
 
     /// Like [`Self::invalidate_frames`], for a surface that's being hidden.
@@ -339,10 +363,11 @@ impl FramePacket {
 }
 
 fn render_thread(
-    renderer: &Mutex<WgpuRenderer>,
     shared: &Shared,
     mailbox: &FrameMailbox<FramePacket>,
     wake: &dyn Fn(),
+    // Whether it was presented, and whether another frame should follow.
+    mut draw: impl FnMut(&mut FramePacket) -> (bool, bool),
 ) {
     /// Lets the main thread find out about a panic, even when nothing else would wake it.
     struct WakeOnPanic<'a>(&'a Shared, &'a dyn Fn());
@@ -360,13 +385,7 @@ fn render_thread(
         let Some(mut frame) = arrived else {
             continue;
         };
-        let (presented, redraw) = {
-            let mut renderer = renderer.lock();
-            (
-                renderer.draw_packet(&mut frame, shared),
-                renderer.needs_redraw(),
-            )
-        };
+        let (presented, redraw) = draw(&mut frame);
         let number = frame.number;
         let stale = frame.surface_generation != shared.surface_generation.load(Ordering::Acquire);
         frame.reset();
@@ -408,5 +427,260 @@ impl WgpuRenderer {
         let presented = self.draw(&frame.scene);
         std::mem::swap(&mut self.frame_atlas, &mut frame.atlas);
         presented
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::{
+        sync::mpsc::{Receiver, Sender, channel},
+        time::Duration,
+    };
+
+    const SOON: Duration = Duration::from_secs(5);
+
+    /// A render thread that presents when told to.
+    struct Harness {
+        shared: Arc<Shared>,
+        mailbox: Arc<FrameMailbox<FramePacket>>,
+        started: Receiver<u64>,
+        go: Option<Sender<bool>>,
+        shown: Receiver<u64>,
+        woken: Receiver<()>,
+        thread: Option<JoinHandle<()>>,
+    }
+
+    impl Harness {
+        fn new() -> Self {
+            let shared = Arc::new(Shared::default());
+            let mailbox = Arc::new(FrameMailbox::new());
+            let (start, started) = channel();
+            let (go, going) = channel::<bool>();
+            let (show, shown) = channel();
+            let (wake, woken) = channel();
+            let thread = {
+                let (shared, mailbox) = (shared.clone(), mailbox.clone());
+                std::thread::spawn(move || {
+                    let wake = move || {
+                        wake.send(()).ok();
+                    };
+                    render_thread(&shared, &mailbox, &wake, |frame| {
+                        start.send(frame.number).ok();
+                        if !going.recv().unwrap_or(false) {
+                            return (false, false);
+                        }
+                        let presented = shared
+                            .present(frame.surface_generation, frame.number, |number| {
+                                show.send(number).ok();
+                            })
+                            .is_ok();
+                        (presented, false)
+                    })
+                })
+            };
+            Self {
+                shared,
+                mailbox,
+                started,
+                go: Some(go),
+                shown,
+                woken,
+                thread: Some(thread),
+            }
+        }
+
+        fn post(&self) {
+            self.shared.post(&self.mailbox, FramePacket::default());
+        }
+
+        fn go(&self, present: bool) {
+            self.go.as_ref().unwrap().send(present).unwrap();
+        }
+
+        fn started(&self) -> u64 {
+            self.started.recv_timeout(SOON).unwrap()
+        }
+
+        fn shown(&self) -> u64 {
+            self.shown.recv_timeout(SOON).unwrap()
+        }
+
+        fn woken(&self) {
+            self.woken.recv_timeout(SOON).unwrap();
+        }
+
+        fn finished(&self, number: u64) {
+            let start = std::time::Instant::now();
+            while self.shared.finished.load(Ordering::SeqCst) < number {
+                assert!(start.elapsed() < SOON, "frame {number} never finished");
+                std::thread::yield_now();
+            }
+        }
+    }
+
+    impl Drop for Harness {
+        fn drop(&mut self) {
+            self.mailbox.close();
+            self.go.take();
+            if let Some(thread) = self.thread.take() {
+                let result = thread.join();
+                if !std::thread::panicking() {
+                    result.unwrap();
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn posting_never_waits_and_the_newest_frame_is_next() {
+        let harness = Harness::new();
+        harness.post();
+        assert_eq!(harness.started(), 1);
+        for _ in 0..3 {
+            harness.post();
+        }
+        harness.go(true);
+        assert_eq!(harness.shown(), 1);
+        assert_eq!(harness.started(), 4);
+        harness.go(true);
+        assert_eq!(harness.shown(), 4);
+    }
+
+    #[test]
+    fn a_frame_painted_before_the_surface_changed_is_not_shown() {
+        let harness = Harness::new();
+        harness.post();
+        harness.started();
+        harness.shared.invalidate_frames();
+        harness.go(true);
+        harness.woken();
+        harness.finished(1);
+        assert!(harness.shown.try_recv().is_err());
+        assert!(harness.shared.frame_failed.load(Ordering::Acquire));
+        assert!(harness.shared.frame_stale.load(Ordering::Acquire));
+        assert!(!harness.shared.presented.load(Ordering::Acquire));
+
+        harness.post();
+        harness.started();
+        harness.go(true);
+        assert_eq!(harness.shown(), 2);
+    }
+
+    #[test]
+    fn a_failed_frame_wakes_the_main_thread_and_is_not_stale() {
+        let harness = Harness::new();
+        harness.post();
+        harness.started();
+        harness.go(false);
+        harness.woken();
+        harness.finished(1);
+        assert!(harness.shared.frame_failed.load(Ordering::Acquire));
+        assert!(!harness.shared.frame_stale.load(Ordering::Acquire));
+    }
+
+    #[test]
+    fn a_resize_waits_for_the_frame_in_flight_and_is_woken_after() {
+        let harness = Harness::new();
+        assert!(!harness.shared.frame_in_flight());
+        harness.post();
+        harness.started();
+        assert!(harness.shared.frame_in_flight());
+        harness.go(true);
+        assert_eq!(harness.shown(), 1);
+        harness.woken();
+        assert!(!harness.shared.frame_in_flight());
+    }
+
+    #[test]
+    fn a_shown_frame_wakes_nobody_who_did_not_ask() {
+        let harness = Harness::new();
+        harness.post();
+        harness.started();
+        harness.go(true);
+        harness.shown();
+        harness.finished(1);
+        assert!(
+            harness
+                .woken
+                .recv_timeout(Duration::from_millis(50))
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn surface_changes_wait_for_a_present_to_end() {
+        let shared = Arc::new(Shared::default());
+        let (entered, inside) = channel();
+        let (leave, leaving) = channel::<()>();
+        let presenting = {
+            let shared = shared.clone();
+            std::thread::spawn(move || {
+                shared
+                    .present(0, (), |()| {
+                        entered.send(()).unwrap();
+                        leaving.recv().unwrap();
+                    })
+                    .is_ok()
+            })
+        };
+        inside.recv_timeout(SOON).unwrap();
+        assert!(shared.surface.try_lock().is_none());
+        leave.send(()).unwrap();
+        assert!(presenting.join().unwrap());
+        shared.invalidate_frames();
+        assert!(shared.present(0, (), |()| panic!("stale")).is_err());
+    }
+
+    #[test]
+    fn closing_ends_the_thread_after_the_frame_being_drawn() {
+        let harness = Harness::new();
+        harness.post();
+        harness.started();
+        harness.post();
+        harness.mailbox.close();
+        harness.go(true);
+        assert_eq!(harness.shown(), 1);
+        drop(harness);
+    }
+
+    #[test]
+    fn a_panic_wakes_the_main_thread() {
+        let shared = Arc::new(Shared::default());
+        let mailbox = Arc::new(FrameMailbox::new());
+        let (wake, woken) = channel();
+        let thread = {
+            let (shared, mailbox) = (shared.clone(), mailbox.clone());
+            std::thread::spawn(move || {
+                render_thread(
+                    &shared,
+                    &mailbox,
+                    &move || {
+                        wake.send(()).ok();
+                    },
+                    |_| panic!("expected by this test"),
+                )
+            })
+        };
+        shared.post(&mailbox, FramePacket::default());
+        woken.recv_timeout(SOON).unwrap();
+        assert!(thread.join().is_err());
+        assert!(shared.redraw_wanted.load(Ordering::Acquire));
+    }
+
+    #[test]
+    fn fast_resizing_never_starves_or_shows_an_old_size() {
+        let harness = Harness::new();
+        for number in 1..=500 {
+            // What a configure does: waits for the frame on its way, then changes the size.
+            if harness.shared.frame_in_flight() {
+                harness.woken();
+            }
+            harness.shared.invalidate_frames();
+            harness.post();
+            assert_eq!(harness.started(), number);
+            harness.go(true);
+            assert_eq!(harness.shown(), number);
+        }
     }
 }

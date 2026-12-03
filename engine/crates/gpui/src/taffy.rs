@@ -665,11 +665,21 @@ impl TaffyLayoutEngine {
         let nodes = self.subtree(id.0);
         let space_changed = self.root_spaces.insert(id.0, available_space) != Some(available_space);
         let mut under_restyled = FxHashSet::default();
-        if !space_changed && !self.restyled.is_empty() {
+        if space_changed {
+            under_restyled.insert(id.0);
+        }
+        if !under_restyled.is_empty() || !self.restyled.is_empty() {
             // Parents come before their children in `nodes`.
             for &node in &nodes {
-                if self.restyled.contains(&node) || under_restyled.contains(&node) {
-                    under_restyled.extend(self.taffy.children(node).expect(EXPECT_MESSAGE));
+                if !self.restyled.contains(&node) && !under_restyled.contains(&node) {
+                    continue;
+                }
+                for child in self.taffy.children(node).expect(EXPECT_MESSAGE) {
+                    // What's in a child of fixed width is likely asked the same as before.
+                    let width = self.taffy.style(child).expect(EXPECT_MESSAGE).size.width;
+                    if width.into_option().is_none() {
+                        under_restyled.insert(child);
+                    }
                 }
             }
         }
@@ -679,8 +689,7 @@ impl TaffyLayoutEngine {
                 continue;
             }
             let unchecked = self.checked.insert(node);
-            let unchanged = !space_changed
-                && !under_restyled.contains(&node)
+            let unchanged = !under_restyled.contains(&node)
                 && !self.taffy.dirty(node).expect(EXPECT_MESSAGE)
                 && (!unchecked || self.answers_match(node, window, cx));
             if !unchanged {

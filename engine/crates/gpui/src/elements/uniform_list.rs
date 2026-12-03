@@ -1501,6 +1501,68 @@ mod test {
             assert!(built.borrow().len() >= 7, "{:?}", built.borrow());
         }
 
+        /// Rows with heights and names of their own, as messages have.
+        struct Messages {
+            ids: Rc<RefCell<Vec<usize>>>,
+            state: gpui::ListState,
+            keep: bool,
+        }
+
+        impl Render for Messages {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                let ids = self.ids.clone();
+                gpui::list(self.state.clone(), move |ix, _, _| {
+                    let id = ids.borrow()[ix];
+                    div()
+                        .id(id)
+                        .debug_selector(move || format!("message {id}"))
+                        .h(height(true, id))
+                        .w_full()
+                        .into_any_element()
+                })
+                .keep_rows(self.keep)
+                .smooth_scroll()
+                .w(px(300.))
+                .h(px(200.))
+            }
+        }
+
+        #[gpui::test]
+        fn removing_a_row_above_leaves_the_seen_ones_in_place(cx: &mut TestAppContext) {
+            for (keep, layers) in [(false, false), (true, false), (false, true), (true, true)] {
+                let ids = Rc::new(RefCell::new((0..500).collect::<Vec<_>>()));
+                let state = gpui::ListState::new(500, gpui::ListAlignment::Top, px(60.));
+                let (rows, list) = (ids.clone(), state.clone());
+                let (view, cx) = cx.add_window_view(move |_, _| Messages {
+                    ids: rows,
+                    state: list,
+                    keep,
+                });
+                let window = cx.window_handle();
+                cx.test_window(window).set_supports_scroll_layers(layers);
+                for _ in 0..4 {
+                    wheel(cx, -90.);
+                }
+                let place = |cx: &mut VisualTestContext| -> Vec<Option<Bounds<Pixels>>> {
+                    view.update(cx, |_, cx| cx.notify());
+                    cx.run_until_parked();
+                    (16..18)
+                        .map(|id| match id {
+                            16 => cx.debug_bounds("message 16"),
+                            _ => cx.debug_bounds("message 17"),
+                        })
+                        .collect()
+                };
+                let before = place(cx);
+                assert!(before.iter().all(Option::is_some), "{before:?}");
+                for _ in 0..3 {
+                    ids.borrow_mut().remove(0);
+                    state.splice(0..1, 0);
+                    assert_eq!(place(cx), before, "keep {keep}, layers {layers}");
+                }
+            }
+        }
+
         #[gpui::test]
         fn kept_rows_in_layers_are_the_same_as_fresh_ones(cx: &mut TestAppContext) {
             assert_same_as_fresh(cx, true, false);

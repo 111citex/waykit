@@ -45,6 +45,7 @@ default, and fit in with the rest of the desktop. It is built on
 | | Page Up and Page Down | Working |
 | | Scroll bar synchronized with its content | Working |
 | | Lists with rows of varying height | Working |
+| | List rows reused while scrolling | Working |
 | Text | Selection across elements, including mixed-direction text | Working |
 | Data transfer | Clipboard: text, images, and files | Working |
 | | Drag and drop: files in and out | Working |
@@ -83,11 +84,10 @@ long as they do in gpui-ce.
 
 ## Roadmap
 
-1. Reuse list rows that have not changed
-2. Themes and GTK/Qt color scheme integration
-3. Component library
-4. Video playback, using [alhazen](https://github.com/alhazen-rs/alhazen-core)
-5. A single example application demonstrating every feature
+1. Themes and GTK/Qt color scheme integration
+2. Component library
+3. Video playback, using [alhazen](https://github.com/alhazen-rs/alhazen-core)
+4. A single example application demonstrating every feature
 
 Two applications are planned on top of waykit: **Wayplorer**, a file explorer and file picker,
 and **Wayemail**, a Gmail client.

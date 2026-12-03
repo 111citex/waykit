@@ -948,6 +948,14 @@ pub trait PlatformWindow: HasWindowHandle + HasDisplayHandle {
     fn on_appearance_changed(&self, callback: Box<dyn FnMut()>);
     fn on_button_layout_changed(&self, _callback: Box<dyn FnMut()>) {}
     fn draw(&self, scene: &Scene);
+    /// Whether `draw` places [`Scene::compose_scroll_layers`]'s layers, and can move them.
+    fn supports_scroll_layers(&self) -> bool {
+        false
+    }
+    /// Wakes whatever moves scroll layers by itself.
+    fn scroll_layer_waker(&self) -> Option<Arc<dyn Fn() + Send + Sync>> {
+        None
+    }
     fn schedule_frame(&self) {}
     fn sprite_atlas(&self) -> Arc<dyn PlatformAtlas>;
     fn is_subpixel_rendering_supported(&self) -> bool;

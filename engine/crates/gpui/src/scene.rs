@@ -5,8 +5,9 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
 use crate::{
-    AtlasTextureId, AtlasTile, Background, Bounds, ContentMask, Corners, Edges, Pixels, Point,
-    Radians, ScaledFilter, ScaledPixels, Size, bounds_tree::BoundsTree, point,
+    AtlasTextureId, AtlasTile, Background, Bounds, ContentMask, Corners, Edges, EntityId,
+    LiveLayer, Pixels, Point, Radians, ScaledFilter, ScaledPixels, Size, bounds_tree::BoundsTree,
+    point,
 };
 use smallvec::SmallVec;
 use std::{
@@ -57,6 +58,105 @@ impl From<bool> for ShaderBool {
     }
 }
 
+/// Names a scroll layer across frames.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct ScrollLayerId(u64);
+
+impl ScrollLayerId {
+    /// A new id, different from all others.
+    pub fn new() -> Self {
+        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        Self(NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed))
+    }
+}
+
+impl Default for ScrollLayerId {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+/// What a scene's live layers came to in one frame.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct LiveAdvance {
+    /// There's more movement to come after this frame.
+    pub active: bool,
+    /// This frame is part of the movement, and is to be presented.
+    pub changed: bool,
+}
+
+#[derive(Clone)]
+pub(crate) struct ScrollLayerStart {
+    pub(crate) id: ScrollLayerId,
+    pub(crate) view: EntityId,
+    pub(crate) clip: Bounds<ScaledPixels>,
+    pub(crate) painted: Bounds<ScaledPixels>,
+    pub(crate) live: Option<LiveLayer>,
+}
+
+/// A scrolling list's content, with more painted than fits in the view. Moving it by whole device
+/// pixels gives what painting it there would, while the view stays inside what was painted.
+#[derive(Clone)]
+pub(crate) struct ScrollLayer {
+    pub(crate) id: ScrollLayerId,
+    /// Whose render made this.
+    pub(crate) view: EntityId,
+    /// What's seen of it. Never moves.
+    pub(crate) clip: Bounds<ScaledPixels>,
+    /// What was painted, where it was then.
+    pub(crate) painted: Bounds<ScaledPixels>,
+    pub(crate) movable: bool,
+    pub(crate) live: Option<LiveLayer>,
+    /// How far it has moved since it was painted. The render thread's to set.
+    live_offset: ScaledPixels,
+    content: LayerContent,
+}
+
+impl ScrollLayer {
+    /// Whether it's shown somewhere else than it was painted.
+    pub(crate) fn has_moved(&self) -> bool {
+        self.live
+            .as_ref()
+            .is_some_and(|live| live.live.moved() != live.painted_at)
+    }
+}
+
+#[derive(Clone)]
+struct ScrollLink {
+    id: ScrollLayerId,
+    ratio: f32,
+    offset: ScaledPixels,
+    content: LayerContent,
+}
+
+#[derive(Clone, Default)]
+struct LayerContent {
+    shadows: Vec<Shadow>,
+    quads: Vec<Quad>,
+    paths: Vec<Path<ScaledPixels>>,
+    underlines: Vec<Underline>,
+    monochrome_sprites: Vec<MonochromeSprite>,
+    subpixel_sprites: Vec<SubpixelSprite>,
+    polychrome_sprites: Vec<PolychromeSprite>,
+    surfaces: Vec<PaintSurface>,
+}
+
+/// Moves one primitive and clips it. `false` if nothing is left to see.
+fn move_into_view(
+    bounds: &mut Bounds<ScaledPixels>,
+    content_mask: &mut ContentMask<ScaledPixels>,
+    offset: ScaledPixels,
+    clip: &Option<Bounds<ScaledPixels>>,
+) -> bool {
+    bounds.origin.y = bounds.origin.y + offset;
+    // Without a clip of its own, what moves stays in the mask it was painted with.
+    if let Some(clip) = clip {
+        content_mask.bounds.origin.y = content_mask.bounds.origin.y + offset;
+        content_mask.bounds = content_mask.bounds.intersect(clip);
+    }
+    !bounds.intersect(&content_mask.bounds).is_empty()
+}
+
 #[derive(Default)]
 #[expect(missing_docs)]
 pub struct Scene {
@@ -73,6 +173,13 @@ pub struct Scene {
     pub polychrome_sprites: Vec<PolychromeSprite>,
     pub surfaces: Vec<PaintSurface>,
     surface_opacities: Vec<f32>,
+    /// Lists that can be moved without painting them again. Their primitives stay out of the
+    /// lists here until [`Scene::compose_scroll_layers`] puts them in.
+    pub(crate) scroll_layers: Vec<ScrollLayer>,
+    active_scroll_layer: bool,
+    /// What moves along with a layer, such as its scroll bar's thumb.
+    scroll_links: Vec<ScrollLink>,
+    active_scroll_link: bool,
     pub backdrop_filters: Vec<BackdropFilter>,
     pub filter_boundaries: Vec<FilterBoundary>,
     render_plan: ScenePlan,
@@ -95,6 +202,10 @@ impl Scene {
         self.polychrome_sprites.clear();
         self.surfaces.clear();
         self.surface_opacities.clear();
+        self.scroll_layers.clear();
+        self.scroll_links.clear();
+        self.active_scroll_link = false;
+        self.active_scroll_layer = false;
         self.backdrop_filters.clear();
         self.filter_boundaries.clear();
         self.render_plan.clear();
@@ -125,6 +236,10 @@ impl Scene {
             .clone_from(&self.polychrome_sprites);
         target.surfaces.clone_from(&self.surfaces);
         target.surface_opacities.clone_from(&self.surface_opacities);
+        target.scroll_layers.clone_from(&self.scroll_layers);
+        target.active_scroll_layer = false;
+        target.scroll_links.clone_from(&self.scroll_links);
+        target.active_scroll_link = false;
         target.backdrop_filters.clone_from(&self.backdrop_filters);
         target.filter_boundaries.clone_from(&self.filter_boundaries);
         self.render_plan.copy_into(&mut target.render_plan);
@@ -206,40 +321,92 @@ impl Scene {
                 .flatten()
                 .unwrap_or_else(|| self.primitive_bounds.insert(clipped_bounds))
         };
+        let layer = if self.active_scroll_layer {
+            self.scroll_layers.last_mut()
+        } else {
+            None
+        };
+        let mut content_mask_clip = None;
+        let layer = layer.and_then(|layer| {
+            let unit = TransformationMatrix::unit();
+            let stays = match &primitive {
+                Primitive::MonochromeSprite(sprite) => sprite.transformation != unit,
+                Primitive::SubpixelSprite(sprite) => sprite.transformation != unit,
+                Primitive::BackdropFilter(_) | Primitive::FilterBoundary(_) => {
+                    // These divide up the scene around them, so they are drawn in place.
+                    content_mask_clip = Some(layer.clip);
+                    true
+                }
+                _ => false,
+            };
+            let fades = primitive.content_mask().fade_out != Edges::default();
+            layer.movable &= !stays && !fades;
+            content_mask_clip.is_none().then_some(&mut layer.content)
+        });
+        let layer = match layer {
+            None if self.active_scroll_link
+                && !matches!(
+                    primitive,
+                    Primitive::BackdropFilter(_) | Primitive::FilterBoundary(_)
+                ) =>
+            {
+                self.scroll_links.last_mut().map(|link| &mut link.content)
+            }
+            layer => layer,
+        };
+        if let Some(clip) = content_mask_clip {
+            match &mut primitive {
+                Primitive::BackdropFilter(filter) => {
+                    filter.content_mask.bounds = filter.content_mask.bounds.intersect(&clip);
+                }
+                Primitive::FilterBoundary(boundary) => {
+                    boundary.content_mask.bounds = boundary.content_mask.bounds.intersect(&clip);
+                }
+                _ => {}
+            }
+        }
+        macro_rules! list {
+            ($list:ident) => {
+                match layer {
+                    Some(content) => &mut content.$list,
+                    None => &mut self.$list,
+                }
+            };
+        }
         match &mut primitive {
             Primitive::Shadow(shadow) => {
                 shadow.order = order;
-                self.shadows.push(*shadow);
+                list!(shadows).push(*shadow);
             }
             Primitive::Quad(quad) => {
                 quad.order = order;
-                self.quads.push(*quad);
+                list!(quads).push(*quad);
             }
             Primitive::Path(path) => {
                 path.order = order;
-                path.id = PathId(self.paths.len());
-                self.paths.push(path.clone());
+                let paths = list!(paths);
+                path.id = PathId(paths.len());
+                paths.push(path.clone());
             }
             Primitive::Underline(underline) => {
                 underline.order = order;
-                self.underlines.push(*underline);
+                list!(underlines).push(*underline);
             }
             Primitive::MonochromeSprite(sprite) => {
                 sprite.order = order;
-                self.monochrome_sprites.push(*sprite);
+                list!(monochrome_sprites).push(*sprite);
             }
             Primitive::SubpixelSprite(sprite) => {
                 sprite.order = order;
-                self.subpixel_sprites.push(*sprite);
+                list!(subpixel_sprites).push(*sprite);
             }
             Primitive::PolychromeSprite(sprite) => {
                 sprite.order = order;
-                self.polychrome_sprites.push(*sprite);
+                list!(polychrome_sprites).push(*sprite);
             }
             Primitive::Surface(surface) => {
                 surface.order = order;
-                self.surfaces.push(surface.clone());
-                self.surface_opacities.push(1.0);
+                list!(surfaces).push(surface.clone());
             }
             Primitive::BackdropFilter(filter) => {
                 filter.order = order;
@@ -271,8 +438,150 @@ impl Scene {
                 PaintOperation::Primitive(primitive) => self.insert_primitive(primitive.clone()),
                 PaintOperation::StartLayer(bounds) => self.push_layer(*bounds),
                 PaintOperation::EndLayer => self.pop_layer(),
+                PaintOperation::StartScrollLayer(start) => self.begin_scroll_layer(start.clone()),
+                PaintOperation::EndScrollLayer => self.end_scroll_layer(),
+                PaintOperation::StartScrollLink(id, ratio) => self.begin_scroll_link(*id, *ratio),
+                PaintOperation::EndScrollLink => self.end_scroll_link(),
             }
         }
+    }
+
+    /// Everything inserted until [`Self::end_scroll_layer`] goes into a layer. They don't nest.
+    pub(crate) fn begin_scroll_layer(&mut self, start: ScrollLayerStart) {
+        debug_assert!(!self.active_scroll_layer);
+        // Above everything before it and below everything after, wherever it moves.
+        self.raise_order_floor();
+        let inside = self.layer_stack.iter().any(Option::is_some) || self.filter_depth > 0;
+        self.active_scroll_layer = true;
+        self.scroll_layers.push(ScrollLayer {
+            id: start.id,
+            view: start.view,
+            clip: start.clip,
+            painted: start.painted,
+            movable: !inside,
+            live: start.live.clone(),
+            live_offset: ScaledPixels(0.),
+            content: LayerContent::default(),
+        });
+        self.paint_operations
+            .push(PaintOperation::StartScrollLayer(start));
+    }
+
+    pub(crate) fn end_scroll_layer(&mut self) {
+        self.active_scroll_layer = false;
+        self.raise_order_floor();
+        self.paint_operations.push(PaintOperation::EndScrollLayer);
+    }
+
+    /// Everything inserted until [`Self::end_scroll_link`] moves along with layer `id`: `ratio`
+    /// down for each pixel scrolled down.
+    pub(crate) fn begin_scroll_link(&mut self, id: ScrollLayerId, ratio: f32) {
+        debug_assert!(!self.active_scroll_layer && !self.active_scroll_link);
+        self.raise_order_floor();
+        self.active_scroll_link = true;
+        self.scroll_links.push(ScrollLink {
+            id,
+            ratio,
+            offset: ScaledPixels(0.),
+            content: LayerContent::default(),
+        });
+        self.paint_operations
+            .push(PaintOperation::StartScrollLink(id, ratio));
+    }
+
+    pub(crate) fn end_scroll_link(&mut self) {
+        self.active_scroll_link = false;
+        self.raise_order_floor();
+        self.paint_operations.push(PaintOperation::EndScrollLink);
+    }
+
+    /// Whether this has content that [`Self::compose_scroll_layers`] still has to place.
+    pub fn has_scroll_layers(&self) -> bool {
+        !self.scroll_layers.is_empty() || !self.scroll_links.is_empty()
+    }
+
+    /// Whether the render thread may want to show this again with its layers moved.
+    pub fn has_live_layers(&self) -> bool {
+        self.scroll_layers.iter().any(|layer| layer.live.is_some())
+    }
+
+    /// One frame on the render thread: the live layers take their next step.
+    pub fn advance_live_layers(&mut self, now: std::time::Instant) -> LiveAdvance {
+        let mut advance = LiveAdvance::default();
+        for layer in &mut self.scroll_layers {
+            let Some(live) = &layer.live else { continue };
+            let tag = live.painted_at;
+            // The moves that take the view to the edges of what's painted.
+            let lowest = tag - (layer.clip.top() - layer.painted.top()).0.floor() as i64;
+            let highest = tag + (layer.painted.bottom() - layer.clip.bottom()).0.floor() as i64;
+            let step = live.live.advance(now, tag, lowest, highest);
+            if layer.movable {
+                let moved = step.moved.clamp(lowest, highest) - tag;
+                layer.live_offset = ScaledPixels(-(moved as f32));
+            }
+            advance.active |= step.active;
+            advance.changed |= step.changed;
+        }
+        for link in &mut self.scroll_links {
+            let layer = self.scroll_layers.iter().find(|layer| layer.id == link.id);
+            let scrolled = layer.map_or(0., |layer| -layer.live_offset.0);
+            link.offset = ScaledPixels((scrolled * link.ratio).round());
+        }
+        advance
+    }
+
+    /// Puts the layers' primitives where they belong by now, clipped to their views.
+    pub fn compose_scroll_layers(&mut self) {
+        if !self.has_scroll_layers() {
+            return;
+        }
+        let layers = std::mem::take(&mut self.scroll_layers)
+            .into_iter()
+            .map(|layer| (layer.live_offset, Some(layer.clip), layer.content));
+        let links = std::mem::take(&mut self.scroll_links)
+            .into_iter()
+            .map(|link| (link.offset, None, link.content));
+        for (offset, clip, content) in layers.chain(links) {
+            macro_rules! bring_in {
+                ($($list:ident),*) => {
+                    $(self.$list.extend(content.$list.into_iter().filter_map(|mut primitive| {
+                        move_into_view(
+                            &mut primitive.bounds,
+                            &mut primitive.content_mask,
+                            offset,
+                            &clip,
+                        )
+                        .then_some(primitive)
+                    }));)*
+                };
+            }
+            self.shadows
+                .extend(content.shadows.into_iter().filter_map(|mut shadow| {
+                    // An inset shadow's shape is worked out from this.
+                    shadow.element_bounds.origin.y = shadow.element_bounds.origin.y + offset;
+                    move_into_view(&mut shadow.bounds, &mut shadow.content_mask, offset, &clip)
+                        .then_some(shadow)
+                }));
+            self.paths
+                .extend(content.paths.into_iter().filter_map(|mut path| {
+                    if !move_into_view(&mut path.bounds, &mut path.content_mask, offset, &clip) {
+                        return None;
+                    }
+                    for vertex in &mut path.vertices {
+                        vertex.xy_position.y = vertex.xy_position.y + offset;
+                    }
+                    Some(path)
+                }));
+            bring_in!(
+                quads,
+                underlines,
+                monochrome_sprites,
+                subpixel_sprites,
+                polychrome_sprites,
+                surfaces
+            );
+        }
+        self.finish();
     }
 
     pub fn finish(&mut self) {
@@ -411,6 +720,10 @@ pub(crate) enum PaintOperation {
     Primitive(Primitive),
     StartLayer(Bounds<ScaledPixels>),
     EndLayer,
+    StartScrollLayer(ScrollLayerStart),
+    EndScrollLayer,
+    StartScrollLink(ScrollLayerId, f32),
+    EndScrollLink,
 }
 
 #[derive(Clone)]
@@ -1493,6 +1806,122 @@ mod tests {
             content_mask: mask(),
             source: SurfaceSource::Unsupported(Size::default()),
         }
+    }
+
+    fn row(y: f32, clip: Bounds<ScaledPixels>) -> Quad {
+        Quad {
+            bounds: Bounds::new(
+                Point::new(scaled(0.), scaled(y)),
+                Size::new(scaled(100.), scaled(20.)),
+            ),
+            content_mask: ContentMask {
+                bounds: clip,
+                ..Default::default()
+            },
+            ..quad()
+        }
+    }
+
+    fn layer_bounds(top: f32, height: f32) -> Bounds<ScaledPixels> {
+        Bounds::new(
+            Point::new(scaled(0.), scaled(top)),
+            Size::new(scaled(100.), scaled(height)),
+        )
+    }
+
+    /// Rows 20 apart in a view of 100, with 60 more painted past each end, scrolled by `scrolled`.
+    fn rows_in_layer(scrolled: f32) -> Scene {
+        let (clip, painted) = (layer_bounds(100., 100.), layer_bounds(40., 220.));
+        let mut scene = Scene::default();
+        scene.insert_primitive(row(120., full_bounds()));
+        scene.begin_scroll_layer(ScrollLayerStart {
+            id: ScrollLayerId::new(),
+            view: EntityId::from(1),
+            clip,
+            painted,
+            live: None,
+        });
+        for ix in -20..40 {
+            scene.insert_primitive(row(ix as f32 * 20. - scrolled, painted));
+        }
+        scene.end_scroll_layer();
+        scene.insert_primitive(backdrop());
+        scene.finish();
+        scene
+    }
+
+    fn seen(scene: &Scene) -> Vec<(f32, f32, f32)> {
+        let mut rows: Vec<_> = scene
+            .quads
+            .iter()
+            .map(|quad| {
+                let seen = quad.bounds.intersect(&quad.content_mask.bounds);
+                (quad.bounds.top().0, seen.top().0, seen.bottom().0)
+            })
+            .collect();
+        rows.sort_by(|a, b| a.partial_cmp(b).unwrap());
+        rows
+    }
+
+    #[test]
+    fn a_moved_layer_shows_what_painting_it_there_would() {
+        for moved in [-60, -37, -1, 0, 1, 20, 59, 60] {
+            let mut moved_scene = rows_in_layer(0.);
+            moved_scene.scroll_layers[0].live_offset = scaled(-moved as f32);
+            moved_scene.compose_scroll_layers();
+            let mut painted = rows_in_layer(moved as f32);
+            painted.compose_scroll_layers();
+            assert_eq!(seen(&moved_scene), seen(&painted), "moved {moved}");
+        }
+    }
+
+    #[test]
+    fn a_thumb_follows_its_layer_and_nothing_else() {
+        let mut scene = rows_in_layer(0.);
+        let id = scene.scroll_layers[0].id;
+        let mut content = Scene::default();
+        std::mem::swap(&mut content, &mut scene);
+        content.begin_scroll_link(id, 0.25);
+        content.insert_primitive(row(10., full_bounds()));
+        content.end_scroll_link();
+        content.begin_scroll_link(ScrollLayerId::new(), 0.25);
+        content.insert_primitive(row(50., full_bounds()));
+        content.end_scroll_link();
+        content.finish();
+        content.scroll_layers[0].live_offset = scaled(-40.);
+        content.advance_live_layers(std::time::Instant::now());
+        content.compose_scroll_layers();
+        let tops: Vec<f32> = content
+            .quads
+            .iter()
+            .map(|quad| quad.bounds.top().0)
+            .collect();
+        assert!(tops.contains(&20.), "{tops:?}");
+        assert!(tops.contains(&50.), "{tops:?}");
+    }
+
+    #[test]
+    fn glass_after_a_layer_stays_above_it() {
+        let mut scene = rows_in_layer(0.);
+        scene.compose_scroll_layers();
+        let top = scene.quads.iter().map(|quad| quad.order).max().unwrap();
+        assert!(scene.backdrop_filters[0].order > top);
+    }
+
+    #[test]
+    fn glass_inside_a_layer_keeps_it_from_moving() {
+        let mut scene = Scene::default();
+        scene.begin_scroll_layer(ScrollLayerStart {
+            id: ScrollLayerId::new(),
+            view: EntityId::from(1),
+            clip: layer_bounds(0., 100.),
+            painted: layer_bounds(0., 100.),
+            live: None,
+        });
+        scene.insert_primitive(backdrop());
+        scene.end_scroll_layer();
+        assert!(!scene.scroll_layers[0].movable);
+        assert_eq!(scene.backdrop_filters.len(), 1);
     }
 
     #[test]

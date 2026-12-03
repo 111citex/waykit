@@ -20,6 +20,7 @@
 //!     .child("Hello");
 //! ```
 
+use crate::smooth_scroll::{PIXELS_PER_LINE, SmoothScroll};
 #[cfg(debug_assertions)]
 use crate::{PaintQuad, TextAlign};
 
@@ -2073,6 +2074,15 @@ pub trait StatefulInteractiveElement: InteractiveElement {
         self
     }
 
+    /// Makes the mouse wheel, Page Up and Page Down glide instead of jump.
+    ///
+    /// Where the platform can, the glide goes on smoothly while the app is busy. Content that
+    /// scrolls sideways too, fades at its edges, or holds filters glides without that.
+    fn smooth_scroll(mut self) -> Self {
+        self.interactivity().wants_smooth_scroll = true;
+        self
+    }
+
     /// Restricts a scroll gesture to the axis it started on, so that a vertical swipe doesn't also scroll sideways.
     ///
     /// See [`Style::restrict_scroll_to_axis`](crate::Style::restrict_scroll_to_axis) for details.
@@ -3123,6 +3133,9 @@ pub struct Interactivity {
     pub(crate) mouse_move_listeners: Vec<MouseMoveListener>,
     pub(crate) mouse_exit_listeners: Vec<MouseExitListener>,
     pub(crate) scroll_wheel_listeners: Vec<ScrollWheelListener>,
+    pub(crate) wants_smooth_scroll: bool,
+    pub(crate) scroll_max: std::cell::Cell<Pixels>,
+    pub(crate) smooth_scroll: Option<Rc<SmoothScroll>>,
     pub(crate) pinch_listeners: Vec<PinchListener>,
     pub(crate) key_down_listeners: Vec<KeyDownListener>,
     pub(crate) key_up_listeners: Vec<KeyUpListener>,
@@ -3277,6 +3290,20 @@ impl Interactivity {
                     );
                 }
 
+                self.smooth_scroll = match (&self.scroll_offset, element_state.as_mut()) {
+                    (Some(offset), Some(state)) if self.wants_smooth_scroll => {
+                        let kept = state
+                            .smooth_scroll
+                            .take()
+                            .filter(|smooth| Rc::ptr_eq(smooth.offset(), offset));
+                        let smooth = kept.unwrap_or_else(|| SmoothScroll::new(offset.clone()));
+                        smooth.plan_overscan();
+                        state.smooth_scroll = Some(smooth.clone());
+                        Some(smooth)
+                    }
+                    _ => None,
+                };
+
                 let style =
                     self.compute_style_internal(None, None, element_state.as_mut(), window, cx);
                 let layout_id = f(style, window, cx);
@@ -3385,7 +3412,8 @@ impl Interactivity {
                 }
 
                 window.with_text_style(style.text_style().cloned(), |window| {
-                    window.with_content_mask(
+                    window.prepaint_scroll_content(
+                        self.scroll_layer(&style),
                         style.overflow_mask(bounds, window.rem_size()),
                         |window| {
                             let hitbox = if self.should_insert_hitbox(&style, window, cx) {
@@ -3437,6 +3465,13 @@ impl Interactivity {
             || window.is_inspector_picking(cx)
     }
 
+    /// The layer to scroll in, if this glides up and down only.
+    fn scroll_layer(&self, style: &Style) -> Option<(crate::ScrollLayerId, (Pixels, Pixels))> {
+        let smooth = self.smooth_scroll.as_ref()?;
+        (style.overflow.y == Overflow::Scroll && style.overflow.x != Overflow::Scroll)
+            .then(|| (smooth.layer, smooth.overscan()))
+    }
+
     fn clamp_scroll_position(
         &self,
         bounds: Bounds<Pixels>,
@@ -3482,6 +3517,7 @@ impl Interactivity {
                 .max(&Default::default());
             // Clamp scroll offset in case scroll max is smaller now (e.g., if children
             // were removed or the bounds became larger).
+            self.scroll_max.set(scroll_max.y);
             let mut scroll_offset = scroll_offset.borrow_mut();
 
             scroll_offset.x = scroll_offset.x.clamp(-scroll_max.x, px(0.));
@@ -3492,10 +3528,18 @@ impl Interactivity {
             }
 
             if let Some(mut scroll_handle_state) = tracked_scroll_handle {
+                scroll_handle_state.smooth_scroll = self.smooth_scroll.as_ref().map(Rc::downgrade);
                 scroll_handle_state.max_offset = scroll_max;
                 scroll_handle_state.bounds = bounds;
             }
 
+            if let Some(smooth) = &self.smooth_scroll {
+                // `update` may run `follow` later, which borrows this again.
+                let offset = *scroll_offset;
+                drop(scroll_offset);
+                smooth.update(scroll_max.y, bounds.size.height, window);
+                return offset;
+            }
             *scroll_offset
         } else {
             Point::default()
@@ -3553,6 +3597,7 @@ impl Interactivity {
 
                 let tab_group = self.tab_group.then_some(self.tab_index).flatten();
 
+                let scroll_layer = self.scroll_layer(&style);
                 let paint_content = |window: &mut Window, cx: &mut App| {
                     // Register the container inside its tab group so `focus_next` enters
                     // its own children. Outside the group, it would sort ahead of the
@@ -3627,7 +3672,8 @@ impl Interactivity {
                 };
 
                 let paint_content_mask = |window: &mut Window, cx: &mut App| {
-                    window.with_content_mask(
+                    window.paint_scroll_content(
+                        scroll_layer,
                         style.overflow_mask(bounds, window.rem_size()),
                         |window| paint_tab_group(window, cx),
                     );
@@ -4387,10 +4433,45 @@ impl Interactivity {
             let line_height = window.line_height();
             let hitbox = hitbox.clone();
             let current_view = window.current_view();
+            let smooth = self.smooth_scroll.clone();
+            let node = window.next_frame.dispatch_tree.active_node_id();
+            let max = self.scroll_max.get();
             window.on_mouse_event(move |event: &ScrollWheelEvent, phase, window, cx| {
+                if let Some(page) = window.page_scroll {
+                    let aimed_at = if page.focused {
+                        node.is_some_and(|node| window.node_contains_focus(node))
+                    } else {
+                        hitbox.should_handle_scroll(window)
+                    };
+                    if phase != DispatchPhase::Bubble || overflow.y != Overflow::Scroll || !aimed_at
+                    {
+                        return;
+                    }
+                    let delta = hitbox.bounds.size.height * page.pages;
+                    let moved = match &smooth {
+                        Some(smooth) => smooth.scroll_by(delta, current_view, window),
+                        None => {
+                            let mut offset = scroll_offset.borrow_mut();
+                            let old = offset.y;
+                            offset.y = (old - delta).clamp(-max, px(0.));
+                            if offset.y != old {
+                                cx.notify(current_view);
+                            }
+                            offset.y != old
+                        }
+                    };
+                    // At its end, the area around it gets a turn, as with the wheel.
+                    if moved {
+                        window.page_scroll = None;
+                    }
+                    return;
+                }
                 if phase == DispatchPhase::Bubble && hitbox.should_handle_scroll(window) {
-                    let mut scroll_offset = scroll_offset.borrow_mut();
-                    let old_scroll_offset = *scroll_offset;
+                    let line_height = if smooth.is_some() {
+                        PIXELS_PER_LINE
+                    } else {
+                        line_height
+                    };
                     let mut delta = event.delta.pixel_delta(line_height);
 
                     if restrict_scroll_to_axis
@@ -4427,6 +4508,17 @@ impl Interactivity {
                             delta_x = Pixels::ZERO;
                         }
                     }
+                    if let Some(smooth) = &smooth {
+                        if event.delta.precise() {
+                            // A touchpad already moves smoothly.
+                            smooth.stop(window.scale_factor());
+                        } else if !delta_y.is_zero() {
+                            smooth.scroll_by(-delta_y, current_view, window);
+                            delta_y = Pixels::ZERO;
+                        }
+                    }
+                    let mut scroll_offset = scroll_offset.borrow_mut();
+                    let old_scroll_offset = *scroll_offset;
                     scroll_offset.y += delta_y;
                     scroll_offset.x += delta_x;
                     if *scroll_offset != old_scroll_offset {
@@ -4764,6 +4856,7 @@ pub struct InteractiveElementState {
     /// blur). `None` means no activation key is pending.
     pub(crate) pending_keyboard_down: Option<Rc<RefCell<Option<u64>>>>,
     pub(crate) scroll_offset: Option<Rc<RefCell<Point<Pixels>>>>,
+    smooth_scroll: Option<Rc<SmoothScroll>>,
     ongoing_scroll: Option<Rc<RefCell<OngoingScroll>>>,
     pub(crate) active_tooltip: Option<Rc<RefCell<Option<ActiveTooltip>>>>,
     pub(crate) style_transitions: Option<Box<StyleTransitionState>>,
@@ -5320,6 +5413,7 @@ struct ScrollHandleState {
     child_bounds: Vec<Bounds<Pixels>>,
     scroll_to_bottom: bool,
     overflow: Point<Overflow>,
+    pub(crate) smooth_scroll: Option<std::rc::Weak<SmoothScroll>>,
     active_item: Option<ScrollActiveItem>,
 }
 
@@ -5359,6 +5453,10 @@ impl Default for ScrollHandle {
 }
 
 impl ScrollHandle {
+    pub(crate) fn smooth_scroll(&self) -> Option<Rc<SmoothScroll>> {
+        self.0.borrow().smooth_scroll.as_ref()?.upgrade()
+    }
+
     /// Creates a new scroll handle with no scroll state. The offset is zero until an element is tracked with it.
     pub fn new() -> Self {
         Self(Rc::default())

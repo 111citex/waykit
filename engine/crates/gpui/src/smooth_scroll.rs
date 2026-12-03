@@ -1,0 +1,642 @@
+//! Wheel scrolling that glides, along the same curve as Chrome's.
+
+use crate::{
+    App, AppContext as _, EntityId, LiveScroll, Pixels, Point, ScrollLayerId, ScrollMotion, Window,
+    px,
+};
+use parking_lot::Mutex;
+use std::{
+    cell::{Cell, RefCell},
+    rc::Rc,
+    sync::Arc,
+    time::{Duration, Instant},
+};
+
+/// How far a wheel's line is: 120 pixels for a notch of three, as in Chrome.
+pub(crate) const PIXELS_PER_LINE: Pixels = px(40.);
+
+/// Distances under this are treated as nothing left to scroll.
+const EPSILON: f64 = 0.01;
+
+/// A cubic bezier from (0, 0) to (1, 1).
+#[derive(Clone, Copy, Debug)]
+struct Bezier {
+    x1: f64,
+    y1: f64,
+    x2: f64,
+    y2: f64,
+}
+
+impl Bezier {
+    /// Ease in and out, starting with `slope`.
+    fn with_initial_slope(slope: f64) -> Self {
+        let x1 = 0.42;
+        Self {
+            x1,
+            y1: x1 * slope.clamp(-1000., 1000.),
+            x2: 0.58,
+            y2: 1.,
+        }
+    }
+
+    fn at(a: f64, b: f64, t: f64) -> f64 {
+        let u = 1. - t;
+        3. * u * u * t * a + 3. * u * t * t * b + t * t * t
+    }
+
+    fn derivative(a: f64, b: f64, t: f64) -> f64 {
+        let u = 1. - t;
+        3. * u * u * a + 6. * u * t * (b - a) + 3. * t * t * (1. - b)
+    }
+
+    /// The parameter where the curve has `x`. `x` only ever grows along these curves.
+    fn parameter(&self, x: f64) -> f64 {
+        let (mut low, mut high) = (0., 1.);
+        for _ in 0..50 {
+            let middle = (low + high) / 2.;
+            if Self::at(self.x1, self.x2, middle) < x {
+                low = middle;
+            } else {
+                high = middle;
+            }
+        }
+        (low + high) / 2.
+    }
+
+    fn value(&self, x: f64) -> f64 {
+        if x <= 0. {
+            0.
+        } else if x >= 1. {
+            1.
+        } else {
+            Self::at(self.y1, self.y2, self.parameter(x))
+        }
+    }
+
+    fn slope(&self, x: f64) -> f64 {
+        let t = self.parameter(x.clamp(0., 1.));
+        let dx = Self::derivative(self.x1, self.x2, t);
+        if dx.abs() < 1e-9 {
+            0.
+        } else {
+            Self::derivative(self.y1, self.y2, t) / dx
+        }
+    }
+}
+
+/// How long a glide over `distance` takes: longer ones are quicker for their length.
+fn duration_for(distance: f64) -> f64 {
+    const SHORT: f64 = 120.;
+    const LONG: f64 = 480.;
+    const SLOWEST: f64 = 12. / 60.;
+    const QUICKEST: f64 = 6. / 60.;
+    let along = ((distance.abs() - SHORT) / (LONG - SHORT)).clamp(0., 1.);
+    SLOWEST + (QUICKEST - SLOWEST) * along
+}
+
+/// One axis of a glide. Positions are in logical pixels.
+#[derive(Clone, Copy, Debug)]
+pub struct ScrollGlide {
+    start: f64,
+    target: f64,
+    began: Duration,
+    duration: f64,
+    curve: Bezier,
+}
+
+impl ScrollGlide {
+    /// A glide from `position` to `target`, beginning at `now`.
+    pub fn new(position: f64, target: f64, now: Duration) -> Self {
+        Self {
+            start: position,
+            target,
+            began: now,
+            duration: duration_for(target - position),
+            // Ease in and out, starting from rest.
+            curve: Bezier::with_initial_slope(0.),
+        }
+    }
+
+    /// Where it ends.
+    pub fn target(&self) -> f64 {
+        self.target
+    }
+
+    fn progress(&self, now: Duration) -> f64 {
+        if self.duration <= 0. {
+            return 1.;
+        }
+        (now.saturating_sub(self.began).as_secs_f64() / self.duration).clamp(0., 1.)
+    }
+
+    /// Where it is at `now`.
+    pub fn position(&self, now: Duration) -> f64 {
+        self.start + (self.target - self.start) * self.curve.value(self.progress(now))
+    }
+
+    /// Pixels per second at `now`.
+    pub fn velocity(&self, now: Duration) -> f64 {
+        if self.is_done(now) {
+            return 0.;
+        }
+        self.curve.slope(self.progress(now)) * (self.target - self.start) / self.duration
+    }
+
+    /// Whether it has ended by `now`.
+    pub fn is_done(&self, now: Duration) -> bool {
+        self.progress(now) >= 1.
+    }
+
+    /// Glides on to a new target, keeping its speed.
+    pub fn retarget(&mut self, target: f64, now: Duration) {
+        if (self.target - target).abs() < EPSILON {
+            self.target = target;
+            return;
+        }
+        let position = self.position(now);
+        let distance = target - position;
+        let velocity = self.velocity(now);
+        if self.is_done(now) {
+            *self = Self::new(position, target, now);
+            return;
+        }
+        let mut duration = duration_for(distance);
+        // A short way left at high speed would bounce if it took the usual time.
+        if velocity.abs() >= EPSILON {
+            let bound = distance / velocity * 2.5;
+            if bound >= 0. {
+                duration = duration.min(bound);
+            }
+        }
+        if distance.abs() < EPSILON || duration < EPSILON {
+            duration = 0.;
+        }
+        let slope = if duration > 0. {
+            velocity * duration / distance
+        } else {
+            0.
+        };
+        *self = Self {
+            start: if duration > 0. { position } else { target },
+            target,
+            began: now,
+            duration,
+            curve: Bezier::with_initial_slope(slope),
+        };
+    }
+}
+
+/// The glide of one scroll area, stepped by whichever thread moves it. Its positions count from
+/// wherever it was first used.
+#[derive(Default)]
+struct WheelMotion(Mutex<WheelState>);
+
+#[derive(Default)]
+struct WheelState {
+    glide: Option<ScrollGlide>,
+    /// Only runs while there are steps, so a wait in between doesn't skip any movement.
+    time: Duration,
+    position: f64,
+}
+
+impl WheelMotion {
+    /// Adds `delta`, with `before` and `after` left to scroll. `false` if that's nothing.
+    fn add(&self, delta: f64, before: f64, after: f64) -> bool {
+        let mut state = self.0.lock();
+        let (now, position) = (state.time, state.position);
+        let from = state.glide.as_ref().map_or(position, ScrollGlide::target);
+        let target = (from + delta).clamp(position - before.max(0.), position + after.max(0.));
+        if (target - from).abs() < EPSILON {
+            return false;
+        }
+        match &mut state.glide {
+            Some(glide) => glide.retarget(target, now),
+            None => state.glide = Some(ScrollGlide::new(position, target, now)),
+        }
+        true
+    }
+
+    /// Pixels still to go, negative when up.
+    fn remaining(&self) -> f64 {
+        let state = self.0.lock();
+        state
+            .glide
+            .as_ref()
+            .map_or(0., |glide| glide.target() - state.position)
+    }
+
+    fn stop(&self) {
+        self.0.lock().glide = None;
+    }
+}
+
+impl ScrollMotion for WheelMotion {
+    fn step(&self, measured: Option<Duration>) -> f32 {
+        let mut state = self.0.lock();
+        state.time += measured.unwrap_or_default();
+        let Some(glide) = state.glide else {
+            return 0.;
+        };
+        let position = glide.position(state.time);
+        let moved = position - state.position;
+        state.position = position;
+        if glide.is_done(state.time) {
+            state.glide = None;
+        }
+        moved as f32
+    }
+
+    fn is_active(&self) -> bool {
+        self.0.lock().glide.is_some()
+    }
+}
+
+/// What a scroll area with `smooth_scroll` keeps between frames.
+pub(crate) struct SmoothScroll {
+    pub(crate) layer: ScrollLayerId,
+    motion: Arc<WheelMotion>,
+    live: Arc<LiveScroll>,
+    offset: Rc<RefCell<Point<Pixels>>>,
+    max: Cell<Pixels>,
+    height: Cell<Pixels>,
+    /// How much to paint above and below the view in this frame.
+    overscan: Cell<(Pixels, Pixels)>,
+    running: Cell<bool>,
+    last_step: Cell<Option<Instant>>,
+}
+
+impl SmoothScroll {
+    pub(crate) fn new(offset: Rc<RefCell<Point<Pixels>>>) -> Rc<Self> {
+        let motion = Arc::new(WheelMotion::default());
+        Rc::new(Self {
+            layer: ScrollLayerId::new(),
+            live: LiveScroll::new(motion.clone()),
+            motion,
+            offset,
+            max: Cell::default(),
+            height: Cell::default(),
+            overscan: Cell::default(),
+            running: Cell::default(),
+            last_step: Cell::default(),
+        })
+    }
+
+    pub(crate) fn offset(&self) -> &Rc<RefCell<Point<Pixels>>> {
+        &self.offset
+    }
+
+    /// Called from each prepaint.
+    pub(crate) fn update(self: &Rc<Self>, max: Pixels, height: Pixels, window: &mut Window) {
+        self.max.set(max);
+        self.height.set(height);
+        let this = self.clone();
+        window.keep_scroll_layer_live(self.layer, &self.live, move |scale| this.follow(scale));
+    }
+
+    /// Decides how much to paint past the view: room for a notch, and more where a glide is
+    /// going. Once a frame, since the render thread may move on in the middle of one.
+    pub(crate) fn plan_overscan(&self) {
+        let little = px(160.);
+        let most = (self.height.get() * 1.5).max(little);
+        let remaining = px(self.motion.remaining() as f32);
+        self.overscan.set((
+            (-remaining).clamp(little, most),
+            remaining.clamp(little, most),
+        ));
+    }
+
+    /// How much to paint above and below the view.
+    pub(crate) fn overscan(&self) -> (Pixels, Pixels) {
+        self.overscan.get()
+    }
+
+    /// Takes over what the render thread has moved.
+    fn follow(&self, scale: f32) {
+        let old_scale = self.live.scale();
+        let moved = self.live.take_unsynced();
+        let mut offset = self.offset.borrow_mut();
+        if moved != 0 {
+            offset.y = (offset.y - px(moved as f32 / old_scale)).clamp(-self.max.get(), px(0.));
+        }
+        self.live
+            .set_room(f32::from(-offset.y), f32::from(self.max.get()), scale);
+    }
+
+    /// Scrolls down by `delta`. `false` at the end.
+    pub(crate) fn scroll_by(
+        self: &Rc<Self>,
+        delta: Pixels,
+        view: EntityId,
+        window: &mut Window,
+    ) -> bool {
+        self.follow(window.scale_factor());
+        let top = -self.offset.borrow().y;
+        let left = self.max.get() - top;
+        if !self
+            .motion
+            .add(f64::from(delta), f64::from(top), f64::from(left))
+        {
+            return false;
+        }
+        self.live.wake();
+        if !self.running.replace(true) {
+            self.last_step.set(None);
+            self.schedule(view, window);
+        }
+        true
+    }
+
+    /// Ends a glide where it is, for a touchpad or a jump to take over.
+    pub(crate) fn stop(&self, scale: f32) {
+        self.motion.stop();
+        self.live.drop_waiting();
+        self.follow(scale);
+    }
+
+    fn schedule(self: &Rc<Self>, view: EntityId, window: &mut Window) {
+        let this = self.clone();
+        window.on_next_frame(move |window, cx| this.frame(view, window, cx));
+    }
+
+    fn frame(self: &Rc<Self>, view: EntityId, window: &mut Window, cx: &mut App) {
+        if !self.live.is_active() {
+            self.running.set(false);
+            // Hitboxes and what's under the pointer catch up with where it ended.
+            cx.notify(view);
+            return;
+        }
+        if self.live.render_driven() {
+            self.last_step.set(None);
+            // More rows before the painted ones run out.
+            let (above, below) = self.overscan.get();
+            let ahead = if self.motion.remaining() < 0. {
+                above
+            } else {
+                below
+            };
+            if self.live.distance_from_painted() > f32::from(ahead) / 4. {
+                cx.notify(view);
+            }
+            window.present_this_frame();
+        } else {
+            let now = Instant::now();
+            let measured = self.last_step.replace(Some(now)).map(|last| now - last);
+            let moved = px(self.motion.step(measured));
+            let mut offset = self.offset.borrow_mut();
+            offset.y = (offset.y - moved).clamp(-self.max.get(), px(0.));
+            drop(offset);
+            cx.notify(view);
+        }
+        self.schedule(view, window);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn ms(ms: u64) -> Duration {
+        Duration::from_millis(ms)
+    }
+
+    #[test]
+    fn durations_follow_distance() {
+        assert!((duration_for(10.) - 0.2).abs() < 1e-9);
+        assert!((duration_for(-120.) - 0.2).abs() < 1e-9);
+        assert!((duration_for(300.) - 0.15).abs() < 1e-9);
+        assert!((duration_for(5000.) - 0.1).abs() < 1e-9);
+    }
+
+    #[test]
+    fn a_glide_starts_and_ends_exactly_and_is_halfway_in_the_middle() {
+        let glide = ScrollGlide::new(50., 150., ms(1000));
+        assert_eq!(glide.position(ms(1000)), 50.);
+        assert!((glide.position(ms(1100)) - 100.).abs() < 1e-6);
+        assert_eq!(glide.position(ms(1200)), 150.);
+        assert!(glide.is_done(ms(1200)));
+        assert_eq!(glide.velocity(ms(1200)), 0.);
+    }
+
+    #[test]
+    fn a_glide_never_goes_backward() {
+        let glide = ScrollGlide::new(0., 400., ms(0));
+        let mut last = 0.;
+        for at in 0..250 {
+            let position = glide.position(ms(at));
+            assert!(position >= last);
+            last = position;
+        }
+    }
+
+    #[test]
+    fn retargeting_keeps_place_and_speed() {
+        for at in [20, 60, 100, 140] {
+            let before = ScrollGlide::new(0., 100., ms(0));
+            let mut after = before;
+            after.retarget(200., ms(at));
+            assert!((after.position(ms(at)) - before.position(ms(at))).abs() < 1e-6);
+            let (old, new) = (before.velocity(ms(at)), after.velocity(ms(at)));
+            assert!((old - new).abs() < old.abs() * 0.01 + 1., "{old} {new}");
+            assert_eq!(after.position(ms(at + 250)), 200.);
+        }
+    }
+
+    #[test]
+    fn turning_back_and_retargeting_after_the_end_arrive() {
+        let mut glide = ScrollGlide::new(0., 300., ms(0));
+        glide.retarget(-100., ms(50));
+        assert_eq!(glide.position(ms(1000)), -100.);
+        glide.retarget(40., ms(2000));
+        assert_eq!(glide.position(ms(2000)), -100.);
+        assert_eq!(glide.position(ms(3000)), 40.);
+    }
+
+    #[test]
+    fn a_target_almost_reached_at_speed_is_soon_done() {
+        let mut glide = ScrollGlide::new(0., 400., ms(0));
+        let position = glide.position(ms(50));
+        glide.retarget(position + 1., ms(50));
+        assert!(glide.is_done(ms(80)));
+        assert_eq!(glide.position(ms(80)), position + 1.);
+    }
+
+    #[test]
+    fn wheel_steps_add_up_to_what_was_asked_and_stop_at_the_ends() {
+        let motion = WheelMotion::default();
+        assert!(motion.add(60., 0., 1000.));
+        assert!(motion.add(60., 0., 1000.));
+        let mut total = motion.step(None);
+        for _ in 0..100 {
+            total += motion.step(Some(ms(5)));
+        }
+        assert!((total - 120.).abs() < 0.01, "{total}");
+        assert!(!motion.is_active());
+        // 120 above and 30 below are left.
+        assert!(motion.add(500., 120., 30.));
+        assert!(!motion.add(500., 120., 30.));
+        // Turning back starts right away.
+        assert!(motion.add(-10., 120., 30.));
+        let mut more = 0.;
+        for _ in 0..100 {
+            more += motion.step(Some(ms(5)));
+        }
+        assert!((more - 20.).abs() < 0.01, "{more}");
+        assert!(motion.add(-1000., 140., 10.));
+        assert!(!motion.add(-1., 140., 10.));
+    }
+
+    #[test]
+    fn more_is_painted_where_a_glide_is_going() {
+        let smooth = SmoothScroll::new(Rc::default());
+        smooth.height.set(px(800.));
+        smooth.plan_overscan();
+        assert_eq!(smooth.overscan(), (px(160.), px(160.)));
+        smooth.motion.add(5000., 0., 9000.);
+        smooth.plan_overscan();
+        assert_eq!(smooth.overscan(), (px(160.), px(1200.)));
+        smooth.motion.stop();
+        smooth.motion.add(-400., 9000., 0.);
+        smooth.plan_overscan();
+        assert_eq!(smooth.overscan(), (px(400.), px(160.)));
+    }
+
+    use crate::{
+        self as gpui, Context, FocusHandle, Render, ScrollDelta, ScrollHandle, ScrollWheelEvent,
+        TestAppContext, VisualTestContext, div, point, prelude::*,
+    };
+
+    struct Areas {
+        outer: ScrollHandle,
+        inner: ScrollHandle,
+        focus: FocusHandle,
+        smooth: bool,
+        typed: bool,
+    }
+
+    impl Render for Areas {
+        fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+            let typed = self.typed;
+            div()
+                .id("outer")
+                .size_full()
+                .overflow_y_scroll()
+                .track_scroll(&self.outer)
+                .when(self.smooth, |this| this.smooth_scroll())
+                .child(
+                    div()
+                        .id("inner")
+                        .track_focus(&self.focus)
+                        .on_key_down(cx.listener(move |_, _, _, cx| {
+                            if typed {
+                                cx.stop_propagation();
+                            }
+                        }))
+                        .w_full()
+                        .h(px(100.))
+                        .overflow_y_scroll()
+                        .track_scroll(&self.inner)
+                        .when(self.smooth, |this| this.smooth_scroll())
+                        .child(div().w_full().h(px(250.))),
+                )
+                .child(div().w_full().h(px(5000.)))
+        }
+    }
+
+    fn areas<'a>(
+        cx: &'a mut TestAppContext,
+        smooth: bool,
+        typed: bool,
+        focused: bool,
+    ) -> (ScrollHandle, ScrollHandle, f32, &'a mut VisualTestContext) {
+        let (outer, inner) = (ScrollHandle::new(), ScrollHandle::new());
+        let handles = (outer.clone(), inner.clone());
+        let (view, cx) = cx.add_window_view(move |_, cx| Areas {
+            outer: handles.0,
+            inner: handles.1,
+            focus: cx.focus_handle(),
+            smooth,
+            typed,
+        });
+        cx.update(|window, cx| {
+            if focused {
+                let focus = view.read(cx).focus.clone();
+                window.focus(&focus, cx);
+            }
+        });
+        cx.run_until_parked();
+        let height = cx.update(|window, _| f32::from(window.viewport_size().height));
+        (outer, inner, height, cx)
+    }
+
+    fn glide(cx: &mut VisualTestContext) {
+        for _ in 0..80 {
+            std::thread::sleep(ms(5));
+            cx.update(|window, cx| window.simulate_next_frame(cx));
+            cx.run_until_parked();
+        }
+    }
+
+    fn top(handle: &ScrollHandle) -> f32 {
+        f32::from(-handle.offset().y)
+    }
+
+    #[gpui::test]
+    fn page_keys_scroll_the_focused_area_then_the_one_around_it(cx: &mut TestAppContext) {
+        let (outer, inner, height, cx) = areas(cx, false, false, true);
+        cx.simulate_keystrokes("pagedown");
+        assert_eq!((top(&outer), top(&inner)), (0., 100.));
+        cx.simulate_keystrokes("pagedown");
+        assert_eq!((top(&outer), top(&inner)), (0., 150.));
+        cx.simulate_keystrokes("pagedown");
+        assert_eq!((top(&outer), top(&inner)), (height, 150.));
+        cx.simulate_keystrokes("pageup");
+        assert_eq!((top(&outer), top(&inner)), (height, 50.));
+    }
+
+    #[gpui::test]
+    fn page_keys_belong_to_whoever_handles_them_first(cx: &mut TestAppContext) {
+        let (outer, inner, _, cx) = areas(cx, false, true, true);
+        cx.simulate_keystrokes("pagedown");
+        assert_eq!((top(&outer), top(&inner)), (0., 0.));
+    }
+
+    #[gpui::test]
+    fn page_keys_scroll_under_the_pointer_without_focus(cx: &mut TestAppContext) {
+        let (outer, _, height, cx) = areas(cx, false, false, false);
+        cx.simulate_mouse_move(point(px(50.), px(300.)), None, Default::default());
+        cx.simulate_keystrokes("pagedown");
+        assert_eq!(top(&outer), height);
+        cx.simulate_keystrokes("shift-pagedown");
+        assert_eq!(top(&outer), height);
+    }
+
+    #[gpui::test]
+    fn smooth_pages_glide_and_add_up(cx: &mut TestAppContext) {
+        let (outer, _, height, cx) = areas(cx, true, false, false);
+        cx.simulate_mouse_move(point(px(50.), px(300.)), None, Default::default());
+        cx.simulate_keystrokes("pagedown");
+        assert_eq!(top(&outer), 0.);
+        cx.simulate_keystrokes("pagedown");
+        glide(cx);
+        assert!((top(&outer) - 2. * height).abs() < 0.1, "{}", top(&outer));
+    }
+
+    #[gpui::test]
+    fn the_wheel_glides_but_a_touchpad_does_not(cx: &mut TestAppContext) {
+        let (outer, _, _, cx) = areas(cx, true, false, false);
+        let position = point(px(50.), px(300.));
+        cx.simulate_mouse_move(position, None, Default::default());
+        let wheel = |delta| ScrollWheelEvent {
+            position,
+            delta,
+            ..Default::default()
+        };
+        cx.simulate_event(wheel(ScrollDelta::Lines(point(0., -3.))));
+        assert_eq!(top(&outer), 0.);
+        glide(cx);
+        let after = top(&outer);
+        assert!((after - 120.).abs() < 0.1, "{after}");
+        cx.simulate_event(wheel(ScrollDelta::Pixels(point(px(0.), px(-10.)))));
+        assert!((top(&outer) - after - 10.).abs() < 0.1);
+    }
+}

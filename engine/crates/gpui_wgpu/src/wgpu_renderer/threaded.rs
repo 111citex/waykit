@@ -7,6 +7,7 @@ use std::{
         atomic::{AtomicBool, AtomicU64, Ordering},
     },
     thread::JoinHandle,
+    time::{Duration, Instant},
 };
 
 use gpui::{DevicePixels, GpuSpecs, Scene, Size};
@@ -28,6 +29,17 @@ struct FramePacket {
     device_generation: u64,
     number: u64,
 }
+
+/// Tells the render thread when the compositor wants another frame, without the main thread.
+pub trait FramePacer: Send {
+    /// Asks to hear about the frame after the next commit. An unanswered request still holds.
+    fn request_frame(&mut self);
+    /// Blocks until it's heard about, for `timeout` at most.
+    fn wait_for_frame(&mut self, timeout: Duration);
+}
+
+/// A hidden window hears about no frames, so a glide there moves on after just over 1/30 s.
+const LONGEST_FRAME_WAIT: Duration = Duration::from_millis(34);
 
 /// What both threads use. Lock order: the renderer, then `surface`.
 #[derive(Default)]
@@ -139,6 +151,7 @@ impl ThreadedRenderer {
         config: WgpuSurfaceConfig,
         compositor_gpu: Option<CompositorGpuHint>,
         extra_requirements: Option<WgpuDeviceRequirements>,
+        pacer: Box<dyn FramePacer>,
         wake: impl Fn() + Send + 'static,
     ) -> anyhow::Result<Self>
     where
@@ -152,12 +165,13 @@ impl ThreadedRenderer {
             extra_requirements,
         )?;
         let threaded = !std::env::var("GPUI_RENDER_THREAD").is_ok_and(|value| value == "0");
-        Self::with_renderer(renderer, threaded, wake)
+        Self::with_renderer(renderer, threaded, pacer, wake)
     }
 
     fn with_renderer(
         mut renderer: WgpuRenderer,
         threaded: bool,
+        mut pacer: Box<dyn FramePacer>,
         wake: impl Fn() + Send + 'static,
     ) -> anyhow::Result<Self> {
         let shared = Arc::new(Shared::default());
@@ -179,9 +193,10 @@ impl ThreadedRenderer {
                 std::thread::Builder::new()
                     .name("gpui-render".into())
                     .spawn(move || {
-                        render_thread(&shared, &mailbox, &wake, |frame| {
+                        let mut composed = Scene::default();
+                        render_thread(&shared, &mailbox, &wake, pacer.as_mut(), |frame| {
                             let mut renderer = renderer.lock();
-                            let presented = renderer.draw_packet(frame, &shared);
+                            let presented = renderer.draw_packet(frame, &mut composed, &shared);
                             (presented, renderer.needs_redraw())
                         })
                     })?,
@@ -199,6 +214,19 @@ impl ThreadedRenderer {
             max_texture_size,
             gpu_specs,
         })
+    }
+
+    /// Whether scroll layers are placed and moved.
+    pub fn supports_scroll_layers(&self) -> bool {
+        self.thread.is_some()
+    }
+
+    /// Has the render thread look for layers to move.
+    pub fn scroll_layer_waker(&self) -> Option<Arc<dyn Fn() + Send + Sync>> {
+        let mailbox = self.mailbox.clone();
+        self.thread
+            .is_some()
+            .then(|| Arc::new(move || mailbox.nudge()) as _)
     }
 
     /// Draws `scene`, or hands it to the render thread. `false` if it's known not to reach the
@@ -366,6 +394,7 @@ fn render_thread(
     shared: &Shared,
     mailbox: &FrameMailbox<FramePacket>,
     wake: &dyn Fn(),
+    pacer: &mut dyn FramePacer,
     // Whether it was presented, and whether another frame should follow.
     mut draw: impl FnMut(&mut FramePacket) -> (bool, bool),
 ) {
@@ -381,17 +410,66 @@ fn render_thread(
     }
     let _wake_on_panic = WakeOnPanic(shared, wake);
 
-    while let Some(arrived) = mailbox.wait_or_nudge() {
-        let Some(mut frame) = arrived else {
+    // The frame on screen, kept for as long as its layers may have to move.
+    let mut shown: Option<FramePacket> = None;
+    let mut gliding = false;
+    loop {
+        let arrived = if gliding {
+            pacer.wait_for_frame(LONGEST_FRAME_WAIT);
+            if mailbox.is_closed() {
+                return;
+            }
+            mailbox.take_pending()
+        } else {
+            match mailbox.wait_or_nudge() {
+                Some(arrived) => arrived,
+                None => return,
+            }
+        };
+        let fresh = arrived.is_some();
+        if let Some(frame) = arrived
+            && let Some(older) = shown.replace(frame)
+        {
+            recycle(older, mailbox);
+        }
+        let is_stale = |frame: &FramePacket| {
+            frame.surface_generation != shared.surface_generation.load(Ordering::Acquire)
+                || frame.device_generation != shared.device_generation.load(Ordering::Acquire)
+        };
+        // Painted for a surface that's gone: only the next paint can show anything.
+        if !fresh && let Some(frame) = shown.take_if(|frame| is_stale(frame)) {
+            recycle(frame, mailbox);
+        }
+        let Some(frame) = shown.as_mut() else {
+            gliding = false;
             continue;
         };
-        let (presented, redraw) = draw(&mut frame);
+
+        let advance = frame.scene.advance_live_layers(Instant::now());
+        gliding = advance.active;
+        if !fresh && !advance.changed {
+            continue;
+        }
+        if gliding {
+            pacer.request_frame();
+        }
+        let (presented, redraw) = draw(frame);
         let number = frame.number;
-        let stale = frame.surface_generation != shared.surface_generation.load(Ordering::Acquire);
-        frame.reset();
-        mailbox.recycle(frame);
+        let stale = is_stale(frame);
+        if !frame.scene.has_live_layers()
+            && let Some(frame) = shown.take()
+        {
+            recycle(frame, mailbox);
+        }
         if redraw {
             shared.redraw_wanted.store(true, Ordering::Release);
+        }
+        if !fresh {
+            // The main thread isn't waiting for a frame that's shown again.
+            if redraw {
+                wake();
+            }
+            continue;
         }
         // No commit means no frame callback, so the main thread must hear of it from here.
         if !presented {
@@ -406,8 +484,18 @@ fn render_thread(
     }
 }
 
+fn recycle(mut frame: FramePacket, mailbox: &FrameMailbox<FramePacket>) {
+    frame.reset();
+    mailbox.recycle(frame);
+}
+
 impl WgpuRenderer {
-    fn draw_packet(&mut self, frame: &mut FramePacket, shared: &Shared) -> bool {
+    fn draw_packet(
+        &mut self,
+        frame: &mut FramePacket,
+        composed: &mut Scene,
+        shared: &Shared,
+    ) -> bool {
         if self.resources.is_none()
             || frame.device_generation != shared.device_generation.load(Ordering::Acquire)
         {
@@ -424,7 +512,13 @@ impl WgpuRenderer {
             threaded.surface_generation = frame.surface_generation;
         }
         std::mem::swap(&mut self.frame_atlas, &mut frame.atlas);
-        let presented = self.draw(&frame.scene);
+        let presented = if frame.scene.has_scroll_layers() {
+            frame.scene.copy_for_rendering(composed);
+            composed.compose_scroll_layers();
+            self.draw(composed)
+        } else {
+            self.draw(&frame.scene)
+        };
         std::mem::swap(&mut self.frame_atlas, &mut frame.atlas);
         presented
     }
@@ -433,12 +527,16 @@ impl WgpuRenderer {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::{
-        sync::mpsc::{Receiver, Sender, channel},
-        time::Duration,
-    };
+    use std::sync::mpsc::{Receiver, Sender, channel};
 
     const SOON: Duration = Duration::from_secs(5);
+
+    struct NoPacer;
+
+    impl FramePacer for NoPacer {
+        fn request_frame(&mut self) {}
+        fn wait_for_frame(&mut self, _: Duration) {}
+    }
 
     /// A render thread that presents when told to.
     struct Harness {
@@ -465,7 +563,7 @@ mod tests {
                     let wake = move || {
                         wake.send(()).ok();
                     };
-                    render_thread(&shared, &mailbox, &wake, |frame| {
+                    render_thread(&shared, &mailbox, &wake, &mut NoPacer, |frame| {
                         start.send(frame.number).ok();
                         if !going.recv().unwrap_or(false) {
                             return (false, false);
@@ -658,6 +756,7 @@ mod tests {
                     &move || {
                         wake.send(()).ok();
                     },
+                    &mut NoPacer,
                     |_| panic!("expected by this test"),
                 )
             })

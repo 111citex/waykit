@@ -39,7 +39,7 @@ use settings::RenderingParameters;
 pub use settings::{FontRasterizationSettings, SubpixelOrder, WgpuSurfaceConfig};
 use target::RenderTarget;
 #[cfg(not(target_family = "wasm"))]
-pub use threaded::ThreadedRenderer;
+pub use threaded::{FramePacer, ThreadedRenderer};
 
 /// Shared GPU context reference, used to coordinate device recovery across multiple windows.
 #[derive(Clone, Default)]

@@ -574,11 +574,21 @@ impl Element for UniformList {
                         scroll_offset = *updated_scroll_offset
                     }
 
+                    // A scroll layer has rows past the view to move into.
+                    let (above, below) = if window.in_scroll_layer() {
+                        let painted = window.content_mask().bounds;
+                        (
+                            (bounds.top() - painted.top()).max(Pixels::ZERO),
+                            (painted.bottom() - bounds.bottom()).max(Pixels::ZERO),
+                        )
+                    } else {
+                        (Pixels::ZERO, Pixels::ZERO)
+                    };
                     let first_visible_element_ix =
-                        (-(scroll_offset.y + padding.top) / item_height).floor() as usize;
-                    let last_visible_element_ix = ((-scroll_offset.y + padded_bounds.size.height)
-                        / item_height)
-                        .ceil() as usize;
+                        (-(scroll_offset.y + padding.top + above) / item_height).floor() as usize;
+                    let last_visible_element_ix =
+                        ((-scroll_offset.y + padded_bounds.size.height + below) / item_height)
+                            .ceil() as usize;
 
                     let visible_range = first_visible_element_ix
                         ..cmp::min(last_visible_element_ix, self.item_count);
@@ -593,52 +603,50 @@ impl Element for UniformList {
                         (self.render_items)(visible_range.clone(), window, cx)
                     };
 
-                    window.with_content_mask(
-                        Some(style.scroll_mask(bounds, window.rem_size())),
-                        |window| {
-                            for (mut item, ix) in items.into_iter().zip(visible_range.clone()) {
-                                let item_origin = padded_bounds.origin
-                                    + scroll_offset
-                                    + point(Pixels::ZERO, item_height * ix);
+                    // A layer is masked already, further out.
+                    let mask = (!window.in_scroll_layer())
+                        .then(|| style.scroll_mask(bounds, window.rem_size()));
+                    window.with_content_mask(mask, |window| {
+                        for (mut item, ix) in items.into_iter().zip(visible_range.clone()) {
+                            let item_origin = padded_bounds.origin
+                                + scroll_offset
+                                + point(Pixels::ZERO, item_height * ix);
 
-                                let available_width = if can_scroll_horizontally {
-                                    padded_bounds.size.width + scroll_offset.x.abs()
-                                } else {
-                                    padded_bounds.size.width
-                                };
-                                let available_space = size(
-                                    AvailableSpace::Definite(available_width),
-                                    AvailableSpace::Definite(item_height),
-                                );
-                                item.layout_as_root(available_space, window, cx);
-                                item.prepaint_at(item_origin, window, cx);
-                                frame_state.items.push(item);
-                            }
-
-                            let bounds = Bounds::new(
-                                padded_bounds.origin + scroll_offset,
-                                padded_bounds.size,
+                            let available_width = if can_scroll_horizontally {
+                                padded_bounds.size.width + scroll_offset.x.abs()
+                            } else {
+                                padded_bounds.size.width
+                            };
+                            let available_space = size(
+                                AvailableSpace::Definite(available_width),
+                                AvailableSpace::Definite(item_height),
                             );
-                            for decoration in &self.decorations {
-                                let mut decoration = decoration.as_ref().compute(
-                                    visible_range.clone(),
-                                    bounds,
-                                    scroll_offset,
-                                    item_height,
-                                    self.item_count,
-                                    window,
-                                    cx,
-                                );
-                                let available_space = size(
-                                    AvailableSpace::Definite(bounds.size.width),
-                                    AvailableSpace::Definite(bounds.size.height),
-                                );
-                                decoration.layout_as_root(available_space, window, cx);
-                                decoration.prepaint_at(bounds.origin, window, cx);
-                                frame_state.decorations.push(decoration);
-                            }
-                        },
-                    );
+                            item.layout_as_root(available_space, window, cx);
+                            item.prepaint_at(item_origin, window, cx);
+                            frame_state.items.push(item);
+                        }
+
+                        let bounds =
+                            Bounds::new(padded_bounds.origin + scroll_offset, padded_bounds.size);
+                        for decoration in &self.decorations {
+                            let mut decoration = decoration.as_ref().compute(
+                                visible_range.clone(),
+                                bounds,
+                                scroll_offset,
+                                item_height,
+                                self.item_count,
+                                window,
+                                cx,
+                            );
+                            let available_space = size(
+                                AvailableSpace::Definite(bounds.size.width),
+                                AvailableSpace::Definite(bounds.size.height),
+                            );
+                            decoration.layout_as_root(available_space, window, cx);
+                            decoration.prepaint_at(bounds.origin, window, cx);
+                            frame_state.decorations.push(decoration);
+                        }
+                    });
                 }
 
                 hitbox
@@ -850,6 +858,13 @@ impl UniformList {
             AvailableSpace::MinContent,
         );
         item_to_measure.layout_as_root(available_space, window, cx)
+    }
+
+    /// Makes the mouse wheel, Page Up and Page Down glide instead of jump. See
+    /// [`StatefulInteractiveElement::smooth_scroll`](crate::StatefulInteractiveElement::smooth_scroll).
+    pub fn smooth_scroll(mut self) -> Self {
+        self.interactivity.wants_smooth_scroll = true;
+        self
     }
 
     /// Connects the list to `handle`, so the list reads scroll requests from it and writes its

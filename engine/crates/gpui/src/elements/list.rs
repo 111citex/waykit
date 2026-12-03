@@ -1931,7 +1931,33 @@ impl Element for List {
         let scroll_top = prepaint.layout.scroll_top;
         let hitbox_id = prepaint.hitbox.id;
         let mut accumulated_scroll_delta = ScrollDelta::default();
+        let node = window.next_frame.dispatch_tree.active_node_id();
         window.on_mouse_event(move |event: &ScrollWheelEvent, phase, window, cx| {
+            if let Some(page) = window.page_scroll {
+                let aimed_at = if page.focused {
+                    node.is_some_and(|node| window.node_contains_focus(node))
+                } else {
+                    hitbox_id.should_handle_scroll(window)
+                };
+                if phase == DispatchPhase::Bubble && aimed_at {
+                    let before = list_state.logical_scroll_top();
+                    list_state.0.borrow_mut().scroll(
+                        &scroll_top,
+                        height,
+                        point(px(0.), -height * page.pages),
+                        current_view,
+                        window,
+                        cx,
+                    );
+                    let after = list_state.logical_scroll_top();
+                    if (before.item_ix, before.offset_in_item)
+                        != (after.item_ix, after.offset_in_item)
+                    {
+                        window.page_scroll = None;
+                    }
+                }
+                return;
+            }
             if phase == DispatchPhase::Bubble && hitbox_id.should_handle_scroll(window) {
                 accumulated_scroll_delta = accumulated_scroll_delta.coalesce(event.delta);
                 let pixel_delta = accumulated_scroll_delta.pixel_delta(px(20.));

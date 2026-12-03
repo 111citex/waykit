@@ -596,6 +596,7 @@ impl WaylandWindowState {
                 config,
                 compositor_gpu,
                 gpu_requirements,
+                Box::new(super::frame_pacer::WaylandFramePacer::new(&surface)),
                 move || frame_ping.ping(),
             )?
         };
@@ -2223,6 +2224,14 @@ impl PlatformWindow for WaylandWindow {
         if state.renderer.needs_redraw() {
             state.redraw_requested = true;
         }
+    }
+
+    fn supports_scroll_layers(&self) -> bool {
+        self.borrow().renderer.supports_scroll_layers()
+    }
+
+    fn scroll_layer_waker(&self) -> Option<Arc<dyn Fn() + Send + Sync>> {
+        self.borrow().renderer.scroll_layer_waker()
     }
 
     fn schedule_frame(&self) {

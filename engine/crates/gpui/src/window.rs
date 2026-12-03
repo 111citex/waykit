@@ -1,3 +1,4 @@
+use crate::scene::ScrollLayerStart;
 use crate::{
     Action, AnyDrag, AnyElement, AnyImageCache, AnyTooltip, AnyView, App, AppContext, Arena, Asset,
     AsyncWindowContext, AtlasTile, AvailableSpace, BackdropFilter, Background, BorderStyle, Bounds,
@@ -5,19 +6,20 @@ use crate::{
     DispatchActionListener, DispatchNodeId, DispatchTree, DisplayId, Edges, Effect, Entity,
     EntityId, EventEmitter, FileDropEvent, Filter, FilterBoundary, FontId, Global, GlobalElementId,
     GlyphId, GlyphRenderMode, GpuSpecs, InputHandler, IntoElement, IsZero, KeyBinding, KeyContext,
-    KeyDownEvent, KeyEvent, Keystroke, KeystrokeEvent, LayoutId, Lerp, LineLayoutIndex, Modifiers,
-    ModifiersChangedEvent, MonochromeSprite, Motion, MouseButton, MouseEvent, MouseMoveEvent,
-    MouseUpEvent, PaintSurface, Path, Pixels, PlatformAtlas, PlatformDisplay, PlatformInput,
-    PlatformInputHandler, PlatformWindow, Point, PolychromeSprite, Priority, PromptButton,
-    PromptLevel, Quad, RasterizedGlyphFormat, Render, RenderGlyphParams, RenderImage,
-    RenderImageParams, RenderSvgParams, Replay, ResizeEdge, ResolvedDirection,
+    KeyDownEvent, KeyEvent, Keystroke, KeystrokeEvent, LayoutId, Lerp, LineLayoutIndex, LiveLayer,
+    LiveScroll, Modifiers, ModifiersChangedEvent, MonochromeSprite, Motion, MouseButton,
+    MouseEvent, MouseMoveEvent, MouseUpEvent, PaintSurface, Path, Pixels, PlatformAtlas,
+    PlatformDisplay, PlatformInput, PlatformInputHandler, PlatformWindow, Point, PolychromeSprite,
+    Priority, PromptButton, PromptLevel, Quad, RasterizedGlyphFormat, Render, RenderGlyphParams,
+    RenderImage, RenderImageParams, RenderSvgParams, Replay, ResizeEdge, ResolvedDirection,
     SMOOTH_SVG_SCALE_FACTOR, SUBPIXEL_VARIANTS_X, SUBPIXEL_VARIANTS_Y, ScaledFilter, ScaledPixels,
-    Scene, Shadow, SharedString, Size, StrikethroughStyle, Style, SubpixelSprite, SubscriberSet,
-    Subscription, SystemWindowTab, SystemWindowTabController, TabStopMap, TaffyLayoutEngine, Task,
-    TextInputConfiguration, TextInputStateChange, TextRenderingMode, TextStyle,
-    TextStyleRefinement, ThermalState, TransformationMatrix, Transition, TransitionState,
-    Underline, UnderlineStyle, UnicodeBidi, WindowAppearance, WindowBackgroundAppearance,
-    WindowBounds, WindowControls, WindowDecorations, WindowOptions, WindowParams, WindowTextSystem,
+    Scene, ScrollLayerId, Shadow, SharedString, Size, StrikethroughStyle, Style, SubpixelSprite,
+    SubscriberSet, Subscription, SystemWindowTab, SystemWindowTabController, TabStopMap,
+    TaffyLayoutEngine, Task, TextInputConfiguration, TextInputStateChange, TextRenderingMode,
+    TextStyle, TextStyleRefinement, ThermalState, TransformationMatrix, Transition,
+    TransitionState, Underline, UnderlineStyle, UnicodeBidi, WindowAppearance,
+    WindowBackgroundAppearance, WindowBounds, WindowControls, WindowDecorations, WindowOptions,
+    WindowParams, WindowTextSystem,
     gestures::{GestureTuning, RecognizedTouchGesture, TouchGestureRecognizer},
     interactive::TouchEvent,
     point, px, rems, size, transparent_black,
@@ -1121,7 +1123,25 @@ pub(crate) struct TooltipRequest {
     tooltip: AnyTooltip,
 }
 
+/// A scroll layer the render thread can move.
+struct LiveScrollEntry {
+    live: Arc<LiveScroll>,
+    /// Catches the list up with the movement, given the scale.
+    follow: Rc<dyn Fn(f32)>,
+}
+
+/// Which scroll area Page Up or Page Down is for.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct PageScroll {
+    /// Pages down.
+    pub(crate) pages: f32,
+    /// Only areas around the focused element, or else the ones under the pointer.
+    pub(crate) focused: bool,
+}
+
 pub(crate) struct DeferredDraw {
+    /// Comes from a scroll layer's content but is painted outside it, so it wouldn't follow.
+    in_scroll_layer: bool,
     current_view: EntityId,
     priority: usize,
     parent_node: DispatchNodeId,
@@ -1316,6 +1336,11 @@ pub struct Window {
     rem_size_override_stack: SmallVec<[Pixels; 8]>,
     pub(crate) viewport_size: Size<Pixels>,
     pub(crate) layout_engine: Option<TaffyLayoutEngine>,
+    /// What's seen of the scroll layer being prepainted or painted.
+    scroll_layer_clip: Option<Bounds<Pixels>>,
+    live_scrolls: FxHashMap<ScrollLayerId, LiveScrollEntry>,
+    /// Pages to scroll, while Page Up or Page Down goes out as a wheel event.
+    pub(crate) page_scroll: Option<PageScroll>,
     /// Where in the element tree layout is being requested, outermost first.
     layout_path: Vec<LayoutPathEntry>,
     /// Roots without an id laid out this frame, to tell them apart.
@@ -2077,6 +2102,9 @@ impl Window {
             rem_size_override_stack: SmallVec::new(),
             viewport_size: content_size,
             layout_engine: Some(TaffyLayoutEngine::new()),
+            scroll_layer_clip: None,
+            live_scrolls: FxHashMap::default(),
+            page_scroll: None,
             layout_path: Vec::new(),
             layout_roots: 0,
             collecting_inline: false,
@@ -3240,6 +3268,22 @@ impl Window {
         let arena_scope = ElementArenaScope::enter(&cx.element_arena);
 
         self.invalidate_entities();
+        // Lists catch up with the render thread first, so this frame sees them where they are.
+        let scale_factor = self.scale_factor();
+        for entry in self.live_scrolls.values() {
+            (entry.follow)(scale_factor);
+        }
+        let moved_views: SmallVec<[EntityId; 4]> = self
+            .rendered_frame
+            .scene
+            .scroll_layers
+            .iter()
+            .filter(|layer| layer.has_moved())
+            .map(|layer| layer.view)
+            .collect();
+        for view in moved_views {
+            self.mark_view_dirty(view);
+        }
         cx.entities.clear_accessed();
         debug_assert!(self.rendered_entity_stack.is_empty());
         self.invalidator.set_dirty(false);
@@ -3318,6 +3362,7 @@ impl Window {
         let previous_window_active = self.rendered_frame.window_active;
         mem::swap(&mut self.rendered_frame, &mut self.next_frame);
         self.next_frame.clear();
+        self.update_live_scrolls();
         let current_focus_path = self.rendered_frame.focus_path();
         let current_window_active = self.rendered_frame.window_active;
         let mut focus_before_listeners = self.focus;
@@ -3840,6 +3885,7 @@ impl Window {
                 [range.start.deferred_draws_index..range.end.deferred_draws_index]
                 .iter()
                 .map(|deferred_draw| DeferredDraw {
+                    in_scroll_layer: deferred_draw.in_scroll_layer,
                     current_view: deferred_draw.current_view,
                     parent_node: reused_subtree.refresh_node_id(deferred_draw.parent_node),
                     element_id_stack: deferred_draw.element_id_stack.clone(),
@@ -4014,6 +4060,198 @@ impl Window {
         } else {
             f(self)
         }
+    }
+
+    /// The bounds seen and the mask to paint with, if a scroll view with `mask` can be a layer.
+    fn scroll_layer_masks(
+        &self,
+        (above, below): (Pixels, Pixels),
+        mask: &ContentMask<Pixels>,
+    ) -> Option<(Bounds<Pixels>, ContentMask<Pixels>)> {
+        if !self.platform_window.supports_scroll_layers() || self.scroll_layer_clip.is_some() {
+            return None;
+        }
+        let mask = mask.intersect(&self.content_mask());
+        if mask.bounds.is_empty() || mask.fade_out != Edges::default() {
+            return None;
+        }
+        let mut painted = mask;
+        painted.bounds.origin.y -= above;
+        painted.bounds.size.height += above + below;
+        Some((mask.bounds, painted))
+    }
+
+    pub(crate) fn in_scroll_layer(&self) -> bool {
+        self.scroll_layer_clip.is_some()
+    }
+
+    fn with_scroll_layer<R>(
+        &mut self,
+        clip: Bounds<Pixels>,
+        painted: ContentMask<Pixels>,
+        f: impl FnOnce(&mut Self) -> R,
+    ) -> R {
+        self.content_mask_stack.push(painted);
+        self.scroll_layer_clip = Some(clip);
+        let result = f(self);
+        self.scroll_layer_clip = None;
+        self.content_mask_stack.pop();
+        result
+    }
+
+    /// Like [`Self::with_content_mask`] for a scroll view in prepaint, as a layer if it can be.
+    pub(crate) fn prepaint_scroll_content<R>(
+        &mut self,
+        layer: Option<(ScrollLayerId, (Pixels, Pixels))>,
+        mask: Option<ContentMask<Pixels>>,
+        f: impl FnOnce(&mut Self) -> R,
+    ) -> R {
+        let masks = layer
+            .zip(mask.as_ref())
+            .and_then(|((_, overscan), mask)| self.scroll_layer_masks(overscan, mask));
+        match masks {
+            Some((clip, painted)) => self.with_scroll_layer(clip, painted, f),
+            None => self.with_content_mask(mask, f),
+        }
+    }
+
+    /// Like [`Self::with_content_mask`] for a scroll view in paint, as a layer if it can be.
+    pub(crate) fn paint_scroll_content<R>(
+        &mut self,
+        layer: Option<(ScrollLayerId, (Pixels, Pixels))>,
+        mask: Option<ContentMask<Pixels>>,
+        f: impl FnOnce(&mut Self) -> R,
+    ) -> R {
+        let masks = layer
+            .zip(mask.as_ref())
+            .and_then(|((_, overscan), mask)| self.scroll_layer_masks(overscan, mask));
+        let (Some((id, _)), Some((clip, painted))) = (layer, masks) else {
+            return self.with_content_mask(mask, f);
+        };
+        let start = ScrollLayerStart {
+            id,
+            view: self.current_view(),
+            clip: self.cover_bounds(clip),
+            painted: self.cover_bounds(painted.bounds),
+            live: self
+                .live_scrolls
+                .get(&id)
+                .map(|entry| LiveLayer::new(entry.live.clone(), entry.live.mark_painted())),
+        };
+        self.next_frame.scene.begin_scroll_layer(start);
+        let result = self.with_scroll_layer(clip, painted, f);
+        self.next_frame.scene.end_scroll_layer();
+        result
+    }
+
+    /// Paints what moves along with scroll layer `id`, by `ratio` for each pixel scrolled.
+    pub(crate) fn paint_scroll_link<R>(
+        &mut self,
+        id: Option<ScrollLayerId>,
+        ratio: f32,
+        f: impl FnOnce(&mut Self) -> R,
+    ) -> R {
+        let Some(id) = id.filter(|_| {
+            self.platform_window.supports_scroll_layers() && self.scroll_layer_clip.is_none()
+        }) else {
+            return f(self);
+        };
+        self.next_frame.scene.begin_scroll_link(id, ratio);
+        let result = f(self);
+        self.next_frame.scene.end_scroll_link();
+        result
+    }
+
+    /// Lets the render thread move layer `id` from the next draw on, where the platform can.
+    pub(crate) fn keep_scroll_layer_live(
+        &mut self,
+        id: ScrollLayerId,
+        live: &Arc<LiveScroll>,
+        follow: impl Fn(f32) + 'static,
+    ) {
+        if !self.platform_window.supports_scroll_layers() {
+            return;
+        }
+        let waker = self.platform_window.scroll_layer_waker();
+        self.live_scrolls.entry(id).or_insert_with(|| {
+            live.set_render_waker(waker);
+            LiveScrollEntry {
+                live: live.clone(),
+                follow: Rc::new(follow),
+            }
+        });
+    }
+
+    /// A new frame is in, which decides what the render thread may do with its layers.
+    fn update_live_scrolls(&mut self) {
+        if self.live_scrolls.is_empty() {
+            return;
+        }
+        let scale_factor = self.scale_factor();
+        let blocked = self.tooltip_bounds.is_some()
+            || self
+                .rendered_frame
+                .deferred_draws
+                .iter()
+                .any(|deferred| deferred.in_scroll_layer);
+        let layers = &self.rendered_frame.scene.scroll_layers;
+        self.live_scrolls.retain(|id, entry| {
+            let layer = layers.iter().find(|layer| layer.id == *id);
+            let may_move = layer.is_some_and(|layer| layer.movable && layer.live.is_some());
+            entry.live.set_may_move(may_move && !blocked);
+            (entry.follow)(scale_factor);
+            layer.is_some()
+        });
+    }
+
+    /// Hitboxes are where layers were painted, so whatever needs them gets a redraw first.
+    fn settle_scroll_layers(&mut self, cx: &mut App) {
+        let layers = &self.rendered_frame.scene.scroll_layers;
+        if layers.iter().any(|layer| layer.has_moved()) {
+            self.draw(cx).clear(cx);
+        }
+    }
+
+    /// Has the frame being made presented, so that the platform's frames pace what's going on.
+    pub(crate) fn present_this_frame(&self) {
+        self.needs_present.set(true);
+    }
+
+    /// Page Up and Page Down that nobody handled scroll like the wheel, by a page.
+    fn scroll_by_page(&mut self, event: &KeyDownEvent, cx: &mut App) {
+        let pages = match event.keystroke.key.as_str() {
+            "pagedown" => 1.,
+            "pageup" => -1.,
+            _ => return,
+        };
+        if event.keystroke.modifiers != Modifiers::default() {
+            return;
+        }
+        let wheel = crate::ScrollWheelEvent {
+            position: self.mouse_position,
+            ..Default::default()
+        };
+        for focused in [true, false] {
+            if focused && self.focus.is_none() {
+                continue;
+            }
+            self.page_scroll = Some(PageScroll { pages, focused });
+            cx.propagate_event = true;
+            self.dispatch_mouse_event(&wheel, cx);
+            let handled = self.page_scroll.take().is_none();
+            if handled {
+                break;
+            }
+        }
+        cx.propagate_event = true;
+    }
+
+    /// Whether `node` from the last frame is around the focused element.
+    pub(crate) fn node_contains_focus(&self, node: DispatchNodeId) -> bool {
+        let tree = &self.rendered_frame.dispatch_tree;
+        self.focus
+            .and_then(|focus| tree.focusable_node_id(focus))
+            .is_some_and(|focused| tree.dispatch_path(focused).contains(&node))
     }
 
     /// Updates the global element offset relative to the current offset. This is used to implement
@@ -4460,6 +4698,7 @@ impl Window {
         self.invalidator.debug_assert_prepaint();
         let parent_node = self.next_frame.dispatch_tree.active_node_id().unwrap();
         self.next_frame.deferred_draws.push(DeferredDraw {
+            in_scroll_layer: self.scroll_layer_clip.is_some(),
             current_view: self.current_view(),
             parent_node,
             element_id_stack: self.element_id_stack.clone(),
@@ -5604,7 +5843,11 @@ impl Window {
     ) -> &mut Hitbox {
         self.invalidator.debug_assert_prepaint();
 
-        let content_mask = self.content_mask();
+        let mut content_mask = self.content_mask();
+        // Content painted beyond a scroll layer's view isn't there to click on.
+        if let Some(clip) = &self.scroll_layer_clip {
+            content_mask.bounds = content_mask.bounds.intersect(clip);
+        }
         let hitbox_id = self.next_hitbox_id;
         self.next_hitbox_id = self.next_hitbox_id.next();
         let hitbox = Hitbox {
@@ -5930,6 +6173,22 @@ impl Window {
     pub fn dispatch_event(&mut self, event: PlatformInput, cx: &mut App) -> DispatchEventResult {
         #[cfg(feature = "profiler")]
         self.window_profiler.begin_input(event.kind_name());
+        // The wheel only needs a list's own bounds, and rows don't react to a pointer passing over
+        // them while they move. Anything else may act on what's under the pointer.
+        let only_passing = match &event {
+            PlatformInput::ScrollWheel(_) => true,
+            PlatformInput::MouseMove(moved) => moved.pressed_button.is_none(),
+            // Held down, these come too fast for a redraw each.
+            PlatformInput::KeyDown(KeyDownEvent { keystroke, .. })
+            | PlatformInput::KeyUp(crate::KeyUpEvent { keystroke }) => {
+                matches!(keystroke.key.as_str(), "pageup" | "pagedown")
+                    && keystroke.modifiers == Modifiers::default()
+            }
+            _ => false,
+        };
+        if !only_passing {
+            self.settle_scroll_layers(cx);
+        }
         let update_count_before = self.invalidator.update_count();
         // Track input modality for focus-visible styling and hover suppression.
         // Hover is suppressed during keyboard modality so that keyboard navigation
@@ -6531,6 +6790,13 @@ impl Window {
         }
 
         self.dispatch_keystroke_observers(event, None, context_stack, cx);
+
+        if let Some(event) = event.downcast_ref::<KeyDownEvent>()
+            && cx.propagate_event
+            && !self.default_prevented
+        {
+            self.scroll_by_page(event, cx);
+        }
     }
 
     pub(crate) fn pending_input_changed(&mut self, cx: &mut App) {

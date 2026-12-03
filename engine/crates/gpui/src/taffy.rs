@@ -88,6 +88,11 @@ pub struct TaffyLayoutEngine {
     last_asked: FxHashMap<NodeId, Vec<Asked>>,
     /// Kept measured nodes already asked again this frame.
     checked: FxHashSet<NodeId>,
+    /// Nodes whose own style changed this frame. Leaves under them are laid out from scratch
+    /// right away, since they'd likely be asked something new and need a second pass.
+    restyled: FxHashSet<NodeId>,
+    /// The styles of stretched roots, across frames.
+    stretched: FxHashMap<NodeId, taffy::Style>,
     /// The space each root was last laid out in, across frames.
     root_spaces: FxHashMap<NodeId, Size<AvailableSpace>>,
     /// `GPUI_LAYOUT_CHECK=1`: compare every layout with one made from scratch.
@@ -124,6 +129,8 @@ impl TaffyLayoutEngine {
             alive: Vec::new(),
             last_asked: FxHashMap::default(),
             checked: FxHashSet::default(),
+            restyled: FxHashSet::default(),
+            stretched: FxHashMap::default(),
             root_spaces: FxHashMap::default(),
             check: std::env::var("GPUI_LAYOUT_CHECK").is_ok_and(|v| v == "1"),
             fresh: std::env::var("GPUI_LAYOUT_FRESH").is_ok_and(|v| v == "1"),
@@ -150,10 +157,12 @@ impl TaffyLayoutEngine {
             self.taffy.remove(node).expect(EXPECT_MESSAGE);
             self.last_asked.remove(&node);
             self.root_spaces.remove(&node);
+            self.stretched.remove(&node);
         }
         self.alive.extend(self.used.drain());
         self.by_key = std::mem::take(&mut self.next_by_key);
         self.checked.clear();
+        self.restyled.clear();
         self.absolute_layout_bounds.clear();
         self.absolute_outer_origins.clear();
         self.computed_available_spaces.clear();
@@ -203,6 +212,7 @@ impl TaffyLayoutEngine {
         // `resolve_directions` owns this field, and sets it before every layout.
         style.direction = current.direction;
         if *current != style {
+            self.restyled.insert(node);
             self.taffy.set_style(node, style).expect(EXPECT_MESSAGE);
         }
     }
@@ -513,6 +523,12 @@ impl TaffyLayoutEngine {
             style.size.height =
                 taffy::style::Dimension::length(round_to_device_pixel(size.height.0, scale_factor));
         }
+        // It was set to `auto` and stretched again: not a change if it ends up the same.
+        if self.stretched.get(&id.0) == Some(&style) {
+            self.restyled.remove(&id.0);
+        } else {
+            self.stretched.insert(id.0, style.clone());
+        }
         if style != before {
             self.taffy.set_style(id.0, style).expect(EXPECT_MESSAGE);
         }
@@ -648,6 +664,15 @@ impl TaffyLayoutEngine {
         let scale_factor = window.scale_factor();
         let nodes = self.subtree(id.0);
         let space_changed = self.root_spaces.insert(id.0, available_space) != Some(available_space);
+        let mut under_restyled = FxHashSet::default();
+        if !space_changed && !self.restyled.is_empty() {
+            // Parents come before their children in `nodes`.
+            for &node in &nodes {
+                if self.restyled.contains(&node) || under_restyled.contains(&node) {
+                    under_restyled.extend(self.taffy.children(node).expect(EXPECT_MESSAGE));
+                }
+            }
+        }
         let mut dirty = FxHashSet::default();
         for &node in &nodes {
             if self.taffy.get_node_context(node).is_none() {
@@ -655,6 +680,7 @@ impl TaffyLayoutEngine {
             }
             let unchecked = self.checked.insert(node);
             let unchanged = !space_changed
+                && !under_restyled.contains(&node)
                 && !self.taffy.dirty(node).expect(EXPECT_MESSAGE)
                 && (!unchecked || self.answers_match(node, window, cx));
             if !unchanged {

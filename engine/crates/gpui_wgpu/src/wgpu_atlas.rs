@@ -30,8 +30,62 @@ pub struct WgpuTextureIdentity(u64);
 
 struct PendingUpload {
     id: AtlasTextureId,
+    texture: wgpu::Texture,
+    bytes_per_pixel: u32,
     bounds: Bounds<DevicePixels>,
     data: Vec<u8>,
+}
+
+/// The atlas as one frame needs it. Painting the next frame can reuse a tile's space or a
+/// texture's id before this frame is drawn, so it keeps its own uploads and textures.
+#[derive(Default)]
+pub(crate) struct AtlasFrame {
+    uploads: Vec<PendingUpload>,
+    textures: FxHashMap<AtlasTextureId, WgpuTextureInfo>,
+}
+
+impl AtlasFrame {
+    /// Writes this frame's uploads to the queue. Doing it again does nothing.
+    pub(crate) fn flush_uploads(&mut self, queue: &wgpu::Queue) {
+        for upload in self.uploads.drain(..) {
+            queue.write_texture(
+                wgpu::TexelCopyTextureInfo {
+                    texture: &upload.texture,
+                    mip_level: 0,
+                    origin: wgpu::Origin3d {
+                        x: upload.bounds.origin.x.0 as u32,
+                        y: upload.bounds.origin.y.0 as u32,
+                        z: 0,
+                    },
+                    aspect: wgpu::TextureAspect::All,
+                },
+                &upload.data,
+                wgpu::TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(upload.bounds.size.width.0 as u32 * upload.bytes_per_pixel),
+                    rows_per_image: None,
+                },
+                wgpu::Extent3d {
+                    width: upload.bounds.size.width.0 as u32,
+                    height: upload.bounds.size.height.0 as u32,
+                    depth_or_array_layers: 1,
+                },
+            );
+        }
+    }
+
+    /// The texture behind `id` when this frame was painted, or `None` if it was gone by then.
+    pub(crate) fn texture_info(&self, id: AtlasTextureId) -> Option<&WgpuTextureInfo> {
+        self.textures.get(&id)
+    }
+
+    /// Takes over from `older`, which will never be drawn. Its uploads go first, since a later
+    /// one may reuse the same space.
+    #[allow(dead_code)]
+    pub(crate) fn take_uploads_from(&mut self, older: &mut AtlasFrame) {
+        older.uploads.append(&mut self.uploads);
+        std::mem::swap(&mut self.uploads, &mut older.uploads);
+    }
 }
 
 struct WgpuAtlasState {
@@ -46,6 +100,7 @@ struct WgpuAtlasState {
     next_texture_identity: u64,
 }
 
+#[derive(Clone)]
 pub struct WgpuTextureInfo {
     pub view: wgpu::TextureView,
     /// Distinguishes backing textures even when their AtlasTextureId slot is reused.
@@ -81,8 +136,29 @@ impl WgpuAtlas {
     }
 
     pub fn before_frame(&self) {
+        let mut frame = AtlasFrame::default();
+        self.capture_frame(&mut frame);
+        frame.flush_uploads(&self.0.lock().queue);
+    }
+
+    /// Adds the uploads made since the last call to `frame`, and gives it the textures alive now.
+    pub(crate) fn capture_frame(&self, frame: &mut AtlasFrame) {
         let mut lock = self.0.lock();
-        lock.flush_uploads();
+        frame.uploads.append(&mut lock.pending_uploads);
+        frame.textures.clear();
+        for textures in [
+            &lock.storage.monochrome_textures,
+            &lock.storage.subpixel_textures,
+            &lock.storage.polychrome_textures,
+        ] {
+            for texture in textures.textures.iter().flatten() {
+                let info = WgpuTextureInfo {
+                    view: texture.view.clone(),
+                    identity: texture.identity,
+                };
+                frame.textures.insert(texture.id, info);
+            }
+        }
     }
 
     pub fn get_texture_info(&self, id: AtlasTextureId) -> WgpuTextureInfo {
@@ -306,47 +382,16 @@ impl WgpuAtlasState {
     }
 
     fn upload_texture(&mut self, id: AtlasTextureId, bounds: Bounds<DevicePixels>, bytes: &[u8]) {
-        let data = self
-            .storage
-            .get(id)
-            .map(|texture| swizzle_upload_data(bytes, texture.format))
-            .unwrap_or_else(|| bytes.to_vec());
-
-        self.pending_uploads
-            .push(PendingUpload { id, bounds, data });
-    }
-
-    fn flush_uploads(&mut self) {
-        for upload in self.pending_uploads.drain(..) {
-            let Some(texture) = self.storage.get(upload.id) else {
-                continue;
-            };
-            let bytes_per_pixel = texture.bytes_per_pixel();
-
-            self.queue.write_texture(
-                wgpu::TexelCopyTextureInfo {
-                    texture: &texture.texture,
-                    mip_level: 0,
-                    origin: wgpu::Origin3d {
-                        x: upload.bounds.origin.x.0 as u32,
-                        y: upload.bounds.origin.y.0 as u32,
-                        z: 0,
-                    },
-                    aspect: wgpu::TextureAspect::All,
-                },
-                &upload.data,
-                wgpu::TexelCopyBufferLayout {
-                    offset: 0,
-                    bytes_per_row: Some(upload.bounds.size.width.0 as u32 * bytes_per_pixel as u32),
-                    rows_per_image: None,
-                },
-                wgpu::Extent3d {
-                    width: upload.bounds.size.width.0 as u32,
-                    height: upload.bounds.size.height.0 as u32,
-                    depth_or_array_layers: 1,
-                },
-            );
-        }
+        let Some(texture) = self.storage.get(id) else {
+            return;
+        };
+        self.pending_uploads.push(PendingUpload {
+            id,
+            texture: texture.texture.clone(),
+            bytes_per_pixel: u32::from(texture.bytes_per_pixel()),
+            bounds,
+            data: swizzle_upload_data(bytes, texture.format),
+        });
     }
 }
 

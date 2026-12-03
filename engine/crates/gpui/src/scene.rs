@@ -105,6 +105,32 @@ impl Scene {
         self.paint_operations.len()
     }
 
+    /// Copies what's needed to draw this finished scene into `target`, reusing its buffers.
+    /// What's needed to paint more into it or replay it isn't copied.
+    pub fn copy_for_rendering(&self, target: &mut Scene) {
+        target.paint_operations.clear();
+        target.primitive_bounds.clear();
+        target.layer_stack.clear();
+        target.filter_depth = 0;
+        target.shadows.clone_from(&self.shadows);
+        target.quads.clone_from(&self.quads);
+        target.paths.clone_from(&self.paths);
+        target.underlines.clone_from(&self.underlines);
+        target
+            .monochrome_sprites
+            .clone_from(&self.monochrome_sprites);
+        target.subpixel_sprites.clone_from(&self.subpixel_sprites);
+        target
+            .polychrome_sprites
+            .clone_from(&self.polychrome_sprites);
+        target.surfaces.clone_from(&self.surfaces);
+        target.surface_opacities.clone_from(&self.surface_opacities);
+        target.backdrop_filters.clone_from(&self.backdrop_filters);
+        target.filter_boundaries.clone_from(&self.filter_boundaries);
+        self.render_plan.copy_into(&mut target.render_plan);
+        target.is_finished = self.is_finished;
+    }
+
     pub fn push_layer(&mut self, bounds: Bounds<ScaledPixels>) {
         self.is_finished = false;
         let order = self.primitive_bounds.insert(bounds);
@@ -1466,6 +1492,29 @@ mod tests {
             bounds: full_bounds(),
             content_mask: mask(),
             source: SurfaceSource::Unsupported(Size::default()),
+        }
+    }
+
+    #[test]
+    fn rendering_copy_replaces_everything_drawn_before() {
+        let mut first = Scene::default();
+        first.insert_primitive(quad());
+        first.insert_primitive(backdrop());
+        first.insert_primitive(quad());
+        first.finish();
+        let mut second = Scene::default();
+        second.insert_primitive(quad());
+        second.finish();
+
+        let mut copy = Scene::default();
+        for scene in [&first, &second] {
+            scene.copy_for_rendering(&mut copy);
+            assert_eq!(copy.quads.len(), scene.quads.len());
+            assert_eq!(copy.backdrop_filters.len(), scene.backdrop_filters.len());
+            assert_eq!(
+                format!("{:?}", copy.render_plan()),
+                format!("{:?}", scene.render_plan())
+            );
         }
     }
 

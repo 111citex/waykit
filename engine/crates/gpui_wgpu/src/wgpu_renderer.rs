@@ -12,6 +12,7 @@ use gpui_render::shaders::interface as shader_interface;
 #[cfg(all(test, feature = "test-support", not(target_family = "wasm")))]
 use smallvec::{SmallVec, smallvec};
 
+use crate::wgpu_atlas::AtlasFrame;
 use std::cell::RefCell;
 use std::rc::Rc;
 use std::sync::{Arc, Mutex};
@@ -62,6 +63,8 @@ pub struct WgpuRenderer {
     resources: Option<WgpuResources>,
     target: RenderTarget,
     atlas: Arc<WgpuAtlas>,
+    /// The atlas as the frame being drawn needs it.
+    frame_atlas: AtlasFrame,
     globals: GlobalBufferLayout,
     rendering_params: RenderingParameters,
     subpixel_order: SubpixelOrder,
@@ -121,6 +124,7 @@ impl WgpuRenderer {
             resources: Some(resources),
             target,
             atlas,
+            frame_atlas: AtlasFrame::default(),
             globals,
             rendering_params,
             subpixel_order: SubpixelOrder::RedGreenBlue,

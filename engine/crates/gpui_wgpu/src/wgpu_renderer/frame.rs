@@ -127,7 +127,7 @@ impl PreparedTargets {
 fn begin_frame(renderer: &mut WgpuRenderer) -> bool {
     let Some(error) = renderer.faults.pending_error.lock().unwrap().take() else {
         renderer.faults.consecutive_failed_frames = 0;
-        renderer.atlas.before_frame();
+        prepare_atlas(renderer);
         return true;
     };
 
@@ -149,8 +149,14 @@ fn begin_frame(renderer: &mut WgpuRenderer) -> bool {
         return false;
     }
 
-    renderer.atlas.before_frame();
+    prepare_atlas(renderer);
     true
+}
+
+fn prepare_atlas(renderer: &mut WgpuRenderer) {
+    renderer.atlas.capture_frame(&mut renderer.frame_atlas);
+    let queue = renderer.resources().queue.clone();
+    renderer.frame_atlas.flush_uploads(&queue);
 }
 
 #[derive(Clone, Copy, PartialEq)]

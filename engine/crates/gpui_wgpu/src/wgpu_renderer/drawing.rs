@@ -66,11 +66,14 @@ impl WgpuRenderer {
         instances: &mut InstanceUpload,
         pass: &mut wgpu::RenderPass<'_>,
     ) -> frame::DrawResult {
-        let texture = self.atlas.get_texture_info(texture_id);
+        // A cached view can replay a paint from before its image was dropped.
+        let Some(texture) = self.frame_atlas.texture_info(texture_id) else {
+            return Ok(());
+        };
         self.draw_instances_with_texture(
             sprites,
             texture_id,
-            &texture,
+            texture,
             &self.resources().pipelines.monochrome_sprites,
             instances,
             pass,
@@ -84,14 +87,17 @@ impl WgpuRenderer {
         instances: &mut InstanceUpload,
         pass: &mut wgpu::RenderPass<'_>,
     ) -> frame::DrawResult {
-        let texture = self.atlas.get_texture_info(texture_id);
+        // A cached view can replay a paint from before its image was dropped.
+        let Some(texture) = self.frame_atlas.texture_info(texture_id) else {
+            return Ok(());
+        };
         let resources = self.resources();
         let pipeline = resources
             .pipelines
             .subpixel_sprites
             .as_ref()
             .unwrap_or(&resources.pipelines.monochrome_sprites);
-        self.draw_instances_with_texture(sprites, texture_id, &texture, pipeline, instances, pass)
+        self.draw_instances_with_texture(sprites, texture_id, texture, pipeline, instances, pass)
     }
 
     pub(super) fn draw_polychrome_sprites(
@@ -102,14 +108,17 @@ impl WgpuRenderer {
         instances: &mut InstanceUpload,
         pass: &mut wgpu::RenderPass<'_>,
     ) -> frame::DrawResult {
-        let texture = self.atlas.get_texture_info(texture_id);
+        // A cached view can replay a paint from before its image was dropped.
+        let Some(texture) = self.frame_atlas.texture_info(texture_id) else {
+            return Ok(());
+        };
         let pipelines = &self.resources().pipelines;
         let pipeline = if smoothed {
             &pipelines.smoothed_polychrome_sprites
         } else {
             &pipelines.polychrome_sprites
         };
-        self.draw_instances_with_texture(sprites, texture_id, &texture, pipeline, instances, pass)
+        self.draw_instances_with_texture(sprites, texture_id, texture, pipeline, instances, pass)
     }
 
     fn draw_instances<T: BufferData>(

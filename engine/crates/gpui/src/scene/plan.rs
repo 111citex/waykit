@@ -58,6 +58,13 @@ pub struct ScenePlan {
 }
 
 impl ScenePlan {
+    /// Copies this plan into `target`, reusing its allocation.
+    pub(super) fn copy_into(&self, target: &mut Self) {
+        target.commands.clone_from(&self.commands);
+        target.requirements = self.requirements;
+        target.scene_lengths = self.scene_lengths.clone();
+    }
+
     pub(super) fn clear(&mut self) {
         self.commands.clear();
         self.requirements = ScenePlanRequirements::default();

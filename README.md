@@ -1,6 +1,10 @@
-# waykit
+<p align="center">
+  <img src="assets/icon.png" alt="The waykit icon: a blue glass ribbon in the shape of a W" width="200">
+</p>
 
-A native UI toolkit for Wayland, written in Rust.
+<h1 align="center">waykit</h1>
+
+<p align="center">A native UI toolkit for Wayland, written in Rust.</p>
 
 waykit is for building desktop applications that stay responsive under load, look refined by
 default, and fit in with the rest of the desktop. It is built on

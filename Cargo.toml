@@ -1,0 +1,15 @@
+[package]
+name = "waykit"
+version = "0.0.0"
+edition = "2024"
+description = "A native UI toolkit for Wayland"
+license = "LGPL-3.0-or-later"
+repository = "https://github.com/111citex/waykit"
+publish = false
+
+[workspace]
+exclude = ["engine"]
+
+[dependencies]
+gpui = { path = "engine/crates/gpui", package = "gpui-ce" }
+gpui_platform = { path = "engine/crates/gpui_platform", package = "gpui_ce_platform", features = ["wayland"] }

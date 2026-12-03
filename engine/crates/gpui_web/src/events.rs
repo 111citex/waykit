@@ -1102,7 +1102,10 @@ impl WebWindowInner {
                     return;
                 }
                 this.with_input_handler(|handler| {
-                    handler.paste(ClipboardItem { entries });
+                    handler.paste(ClipboardItem {
+                        entries,
+                        ..Default::default()
+                    });
                 });
             });
         })

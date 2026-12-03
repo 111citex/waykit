@@ -64,7 +64,10 @@ impl Pasteboard {
                     entries.push(string_item);
                 }
 
-                return Some(ClipboardItem { entries });
+                return Some(ClipboardItem {
+                    entries,
+                    ..Default::default()
+                });
             }
         }
 
@@ -72,6 +75,7 @@ impl Pasteboard {
         if let Some(string_entry) = self.read_string_from_pasteboard() {
             return Some(ClipboardItem {
                 entries: vec![string_entry],
+                ..Default::default()
             });
         }
 
@@ -98,6 +102,7 @@ impl Pasteboard {
 
                 ClipboardItem {
                     entries: vec![ClipboardEntry::Image(Image { format, bytes, id })],
+                    ..Default::default()
                 }
             })
         } else {
@@ -349,6 +354,7 @@ mod tests {
             entries: vec![ClipboardEntry::String(
                 ClipboardString::new("2".to_string()).with_json_metadata(vec![3, 4]),
             )],
+            ..Default::default()
         };
         pasteboard.write(item.clone());
         assert_eq!(pasteboard.read(), Some(item));

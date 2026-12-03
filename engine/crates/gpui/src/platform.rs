@@ -3403,10 +3403,22 @@ pub enum CursorStyle {
 }
 
 /// A clipboard item that should be copied to the clipboard
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct ClipboardItem {
     /// The entries in this clipboard item.
     pub entries: Vec<ClipboardEntry>,
+    /// Whether pasting this item's files should copy or move them.
+    pub file_operation: ClipboardFileOperation,
+}
+
+/// What pasting the files in a [`ClipboardItem`] should do with the originals.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum ClipboardFileOperation {
+    /// Keep them.
+    #[default]
+    Copy,
+    /// Move them. Only Wayland passes this on to other programs.
+    Cut,
 }
 
 /// An error produced by [`Platform::read_from_clipboard_async`].
@@ -3459,6 +3471,7 @@ impl ClipboardItem {
     pub fn new_string(text: String) -> Self {
         Self {
             entries: vec![ClipboardEntry::String(ClipboardString::new(text))],
+            ..Self::default()
         }
     }
 
@@ -3469,6 +3482,7 @@ impl ClipboardItem {
                 text,
                 metadata: Some(metadata),
             })],
+            ..Self::default()
         }
     }
 
@@ -3478,6 +3492,7 @@ impl ClipboardItem {
             entries: vec![ClipboardEntry::String(
                 ClipboardString::new(text).with_json_metadata(metadata),
             )],
+            ..Self::default()
         }
     }
 
@@ -3485,6 +3500,7 @@ impl ClipboardItem {
     pub fn new_image(image: &Image) -> Self {
         Self {
             entries: vec![ClipboardEntry::Image(image.clone())],
+            ..Self::default()
         }
     }
 
@@ -3561,6 +3577,7 @@ impl From<ClipboardEntry> for ClipboardItem {
     fn from(value: ClipboardEntry) -> Self {
         Self {
             entries: vec![value],
+            ..Self::default()
         }
     }
 }

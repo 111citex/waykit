@@ -124,7 +124,10 @@ pub(crate) fn read_from_clipboard() -> Option<ClipboardItem> {
         log_unsupported_clipboard_formats();
         return None;
     }
-    Some(ClipboardItem { entries })
+    Some(ClipboardItem {
+        entries,
+        ..Default::default()
+    })
 }
 
 pub(crate) fn with_file_names<F>(hdrop: HDROP, mut f: F)

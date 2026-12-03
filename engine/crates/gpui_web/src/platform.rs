@@ -613,7 +613,10 @@ impl Platform for WebPlatform {
                 }
             }
             if !entries.is_empty() {
-                Ok(Some(ClipboardItem { entries }))
+                Ok(Some(ClipboardItem {
+                    entries,
+                    ..Default::default()
+                }))
             } else if saw_unsupported_type {
                 Err(ClipboardReadError::UnsupportedContent)
             } else {

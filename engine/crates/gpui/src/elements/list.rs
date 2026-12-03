@@ -13,15 +13,18 @@
 //! For scrolling behavior and update patterns, see the
 //! [lists and scrolling guide](crate::_documentation::guides::lists_and_scrolling).
 
+use super::kept_rows::{BuiltRow, KeptRow, KeptRows};
 use crate::smooth_scroll::{PIXELS_PER_LINE, ScrollTarget, SmoothScroll};
 use crate::{
-    AnyElement, App, AppContext, AvailableSpace, Bounds, ContentMask, DispatchPhase, Edges,
-    Element, EntityId, FocusHandle, GlobalElementId, Hitbox, HitboxBehavior, InspectorElementId,
-    IntoElement, Overflow, Pixels, Point, ScrollDelta, ScrollWheelEvent, Size, Style,
-    StyleRefinement, Styled, Window, point, px, size,
+    AnyElement, App, AvailableSpace, Bounds, ContentMask, DispatchPhase, Edges, Element, EntityId,
+    FocusHandle, GlobalElementId, Hitbox, HitboxBehavior, InspectorElementId, IntoElement,
+    Overflow, Pixels, Point, ScrollDelta, ScrollWheelEvent, Size, Style, StyleRefinement, Styled,
+    Window, point, px, size,
 };
+use collections::FxHashMap;
 use collections::VecDeque;
 use refineable::Refineable as _;
+use std::mem;
 use std::{cell::RefCell, ops::Range, rc::Rc};
 use sum_tree::{Bias, Dimensions, SumTree};
 
@@ -79,6 +82,7 @@ pub fn list(
 ) -> List {
     List {
         wants_smooth_scroll: false,
+        keep_rows: true,
         state,
         render_item: Box::new(render_item),
         style: StyleRefinement::default(),
@@ -89,6 +93,7 @@ pub fn list(
 /// The element returned by [`list`]. Style it, then return it from `render`.
 pub struct List {
     wants_smooth_scroll: bool,
+    keep_rows: bool,
     state: ListState,
     render_item: Box<RenderItemFn>,
     style: StyleRefinement,
@@ -96,6 +101,14 @@ pub struct List {
 }
 
 impl List {
+    /// Sets whether rows are kept while scrolling, rather than built again. On by default.
+    ///
+    /// Turn it off if rows show something that changes without a `notify`.
+    pub fn keep_rows(mut self, keep: bool) -> Self {
+        self.keep_rows = keep;
+        self
+    }
+
     /// Makes the mouse wheel, Page Up and Page Down glide instead of jump.
     pub fn smooth_scroll(mut self) -> Self {
         self.wants_smooth_scroll = true;
@@ -229,6 +242,10 @@ struct StateInner {
     pending_scroll: Option<PendingScroll>,
     follow_state: FollowState,
     smooth_scroll: Option<Rc<SmoothScroll>>,
+    keep_rows: bool,
+    kept_rows: KeptRows,
+    /// The mask that the rows kept in this frame were painted in.
+    kept_mask: ContentMask<Pixels>,
     /// The height taken for unmeasured items, held still during a drag of the scroll bar.
     dragged_average: Option<Pixels>,
     /// Where the last layout put the top, which the logical one may leave open.
@@ -404,8 +421,16 @@ struct LayoutItemsResponse {
 
 struct ItemLayout {
     index: usize,
-    element: AnyElement,
+    row: ItemRow,
     size: Size<Pixels>,
+}
+
+enum ItemRow {
+    Laid(AnyElement),
+    Built(AnyElement, BuiltRow),
+    /// To be kept, if its place turns out to allow it.
+    Keep,
+    Kept(KeptRow, Point<Pixels>),
 }
 
 /// The hitbox and laid-out rows that a [`List`] carries from prepaint to paint. You don't construct it.
@@ -511,6 +536,9 @@ impl ListState {
             pending_scroll: None,
             follow_state: FollowState::default(),
             smooth_scroll: None,
+            keep_rows: true,
+            kept_rows: KeptRows::default(),
+            kept_mask: ContentMask::default(),
             dragged_average: None,
             last_scroll_top: ListOffset::default(),
         })));
@@ -567,6 +595,7 @@ impl ListState {
     pub fn reset(&self, element_count: usize) {
         let old_count = {
             let state = &mut *self.0.borrow_mut();
+            state.kept_rows = KeptRows::default();
             state.reset = true;
             state.measuring_behavior.reset();
             state.logical_scroll_top = None;
@@ -592,6 +621,7 @@ impl ListState {
             height,
         };
         let mut state = self.0.borrow_mut();
+        state.kept_rows = KeptRows::default();
         let new_items = state
             .items
             .iter()
@@ -627,6 +657,7 @@ impl ListState {
 
     fn remeasure_items_with_scroll_anchor(&self, range: Range<usize>, scroll_anchor: ScrollAnchor) {
         let state = &mut *self.0.borrow_mut();
+        state.kept_rows = KeptRows::default();
 
         if let Some(scroll_top) = state.logical_scroll_top {
             if range.contains(&scroll_top.item_ix) {
@@ -761,6 +792,7 @@ impl ListState {
         focus_handles: impl IntoIterator<Item = Option<FocusHandle>>,
     ) {
         let state = &mut *self.0.borrow_mut();
+        state.kept_rows = KeptRows::default();
 
         let mut old_items = state.items.cursor::<Count>(());
         let mut new_items = old_items.slice(&Count(old_range.start), Bias::Right);
@@ -1359,7 +1391,7 @@ impl StateInner {
         }
         self.scroll_to_delta(scroll_top, height, delta.y);
         self.call_scroll_handler(scroll_top, height, window, cx);
-        cx.notify(current_view);
+        window.notify_scrolled(current_view, cx);
     }
 
     fn scroll_to_delta(&mut self, scroll_top: &ListOffset, height: Pixels, delta: Pixels) {
@@ -1489,12 +1521,38 @@ impl StateInner {
         self.items = SumTree::from_iter(measured_items, ());
     }
 
+    /// Lays out row `ix`, unless it was measured and may be kept.
+    fn lay_out_row(
+        &self,
+        ix: usize,
+        measured: Option<Size<Pixels>>,
+        keeps: bool,
+        space: Size<AvailableSpace>,
+        render_item: &mut RenderItemFn,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> (ItemRow, Size<Pixels>) {
+        if keeps
+            && let Some(size) = measured
+            && self
+                .kept_rows
+                .row(ix)
+                .is_some_and(|row| row.bounds.size.height == size.height)
+        {
+            return (ItemRow::Keep, size);
+        }
+        let mut element = render_item(ix, window, cx);
+        let size = element.layout_as_root(space, window, cx);
+        (ItemRow::Laid(element), size)
+    }
+
     fn layout_items(
         &mut self,
         available_width: Option<Pixels>,
         available_height: Pixels,
         (above, below): (Pixels, Pixels),
         padding: &Edges<Pixels>,
+        keeps: bool,
         render_item: &mut RenderItemFn,
         window: &mut Window,
         cx: &mut App,
@@ -1539,8 +1597,15 @@ impl StateInner {
             // If we're within the visible area or the height wasn't cached, render and measure the item's element
             if visible_height < available_height + below || size.is_none() {
                 let item_index = scroll_top.item_ix + ix;
-                let mut element = render_item(item_index, window, cx);
-                let element_size = element.layout_as_root(available_item_space, window, cx);
+                let (row, element_size) = self.lay_out_row(
+                    item_index,
+                    size,
+                    keeps,
+                    available_item_space,
+                    render_item,
+                    window,
+                    cx,
+                );
                 size = Some(element_size);
 
                 // If there's a pending scroll adjustment for the scroll-top
@@ -1571,7 +1636,7 @@ impl StateInner {
                 if visible_height < available_height + below {
                     item_layouts.push_back(ItemLayout {
                         index: item_index,
-                        element,
+                        row,
                         size: element_size,
                     });
                     if item.contains_focused(window, cx) {
@@ -1610,7 +1675,7 @@ impl StateInner {
                     });
                     item_layouts.push_front(ItemLayout {
                         index: item_index,
-                        element,
+                        row: ItemRow::Laid(element),
                         size: element_size,
                     });
                     if item.contains_focused(window, cx) {
@@ -1649,14 +1714,17 @@ impl StateInner {
             if let Some(item) = cursor.item() {
                 let size = if leading_overdraw < above {
                     let index = cursor.start().0;
-                    let mut element = render_item(index, window, cx);
-                    let size = element.layout_as_root(available_item_space, window, cx);
-                    height_above += size.height;
-                    item_layouts.push_front(ItemLayout {
+                    let (row, size) = self.lay_out_row(
                         index,
-                        element,
-                        size,
-                    });
+                        item.size(),
+                        keeps,
+                        available_item_space,
+                        render_item,
+                        window,
+                        cx,
+                    );
+                    height_above += size.height;
+                    item_layouts.push_front(ItemLayout { index, row, size });
                     if item.contains_focused(window, cx) {
                         rendered_focused_item = true;
                     }
@@ -1713,7 +1781,7 @@ impl StateInner {
                     let size = element.layout_as_root(available_item_space, window, cx);
                     item_layouts.push_back(ItemLayout {
                         index: item_index,
-                        element,
+                        row: ItemRow::Laid(element),
                         size,
                     });
                     break;
@@ -1737,6 +1805,7 @@ impl StateInner {
         padding: Edges<Pixels>,
         content_mask: ContentMask<Pixels>,
         autoscroll: bool,
+        may_keep: bool,
         render_item: &mut RenderItemFn,
         window: &mut Window,
         cx: &mut App,
@@ -1754,11 +1823,18 @@ impl StateInner {
                 .as_ref()
                 .map(|smooth| (smooth.layer, smooth.overscan()));
             let overscan = window.scroll_layer_overscan(layer, &content_mask);
+            let item_count = self.items.summary().count;
+            let next = window.prepaint_scroll_content(layer, Some(content_mask), |window| {
+                KeptRows::begin(item_count, window)
+            });
+            let keeps = may_keep && self.kept_rows.follows(&next);
+            let scale = window.scale_factor();
             let mut layout_response = self.layout_items(
                 Some(bounds.size.width),
                 bounds.size.height,
                 overscan,
                 &padding,
+                keeps,
                 render_item,
                 window,
                 cx,
@@ -1774,7 +1850,31 @@ impl StateInner {
                 item_origin.y -= layout_response.height_above;
                 for item in &mut layout_response.item_layouts {
                     window.prepaint_scroll_content(layer, Some(content_mask), |window| {
-                        item.element.prepaint_at(item_origin, window, cx);
+                        let row_bounds = Bounds::new(item_origin, item.size);
+                        let row = mem::replace(&mut item.row, ItemRow::Keep);
+                        let mut element = match row {
+                            ItemRow::Laid(element) => element,
+                            _ => {
+                                let moved =
+                                    self.kept_rows.moved(item.index, item_origin, &next, scale);
+                                if let Some((row, delta)) = moved {
+                                    let row = row.prepaint_moved(delta, window);
+                                    item.row = ItemRow::Kept(row, delta);
+                                    return;
+                                }
+                                let mut element = render_item(item.index, window, cx);
+                                let space = size(
+                                    AvailableSpace::Definite(bounds.size.width),
+                                    AvailableSpace::MinContent,
+                                );
+                                element.layout_as_root(space, window, cx);
+                                element
+                            }
+                        };
+                        let row = BuiltRow::prepaint(row_bounds, window, |window| {
+                            element.prepaint_at(item_origin, window, cx);
+                        });
+                        item.row = ItemRow::Built(element, row);
                     });
 
                     if let Some(autoscroll_bounds) = window.take_autoscroll()
@@ -1852,6 +1952,8 @@ impl StateInner {
             } else {
                 layout_response.item_layouts.clear();
             }
+            self.kept_mask = self.kept_rows.mask();
+            self.kept_rows = next;
 
             Ok(layout_response)
         })
@@ -1982,6 +2084,7 @@ impl Element for List {
                         available_height,
                         Default::default(),
                         &padding,
+                        false,
                         &mut self.render_item,
                         window,
                         cx,
@@ -2071,11 +2174,14 @@ impl Element for List {
         let padding = style
             .padding
             .to_pixels(bounds.size.into(), window.rem_size());
+        state.keep_rows = self.keep_rows;
+        let may_keep = self.keep_rows && window.can_keep_rows(cx);
         let layout = match state.prepaint_items(
             bounds,
             padding,
             content_mask,
             true,
+            may_keep,
             &mut self.render_item,
             window,
             cx,
@@ -2088,6 +2194,8 @@ impl Element for List {
                         bounds,
                         padding,
                         content_mask,
+                        false,
+                        // What the first try kept is used up.
                         false,
                         &mut self.render_item,
                         window,
@@ -2201,9 +2309,23 @@ impl Element for List {
             layer,
             Some(style.scroll_mask(bounds, window.rem_size())),
             |window| {
+                let kept_mask = self.state.0.borrow().kept_mask;
+                let mut rows = FxHashMap::default();
                 for item in &mut prepaint.layout.item_layouts {
-                    item.element.paint(window, cx);
+                    let kept = match &mut item.row {
+                        ItemRow::Built(element, row) => {
+                            row.paint(window, |window| element.paint(window, cx))
+                        }
+                        ItemRow::Kept(row, delta) => {
+                            Some(row.paint_moved(*delta, kept_mask, window))
+                        }
+                        ItemRow::Laid(_) | ItemRow::Keep => None,
+                    };
+                    if let Some(kept) = kept {
+                        rows.insert(item.index, kept);
+                    }
                 }
+                self.state.0.borrow_mut().kept_rows.rows = rows;
             },
         );
     }

@@ -6,6 +6,7 @@ mod deferred;
 mod div;
 mod image_cache;
 mod img;
+mod kept_rows;
 mod list;
 mod scrollbar;
 mod surface;

@@ -7,17 +7,16 @@
 //! The [lists and scrolling guide](crate::_documentation::guides::lists_and_scrolling) compares
 //! both list elements and shows how to keep their state on a view.
 
-use crate::window::SceneRange as _;
+use super::kept_rows::{BuiltRow, KeptRow, KeptRows};
+use crate::ContentMask;
 use crate::{
     AnyElement, App, AvailableSpace, Bounds, Element, ElementId, Entity, GlobalElementId, Hitbox,
     InspectorElementId, InteractiveElement, Interactivity, IntoElement, IsZero, LayoutId,
     ListSizingBehavior, Overflow, Pixels, Point, ScrollHandle, Size, StyleRefinement, Styled,
     Window, point, px, size,
 };
-use crate::{ContentMask, PaintIndex, PrepaintStateIndex, TextStyle};
 use collections::FxHashMap;
 use smallvec::SmallVec;
-use std::mem;
 use std::{cell::RefCell, cmp, ops::Range, rc::Rc};
 
 use super::ListHorizontalSizingBehavior;
@@ -134,33 +133,8 @@ pub struct UniformListFrameState {
 }
 
 enum Row {
-    Built {
-        element: AnyElement,
-        bounds: Bounds<Pixels>,
-        prepaint: Range<PrepaintStateIndex>,
-        pinned: bool,
-    },
+    Built(AnyElement, BuiltRow),
     Kept(KeptRow, Point<Pixels>),
-}
-
-/// A row as the last frame drew it.
-#[derive(Clone)]
-struct KeptRow {
-    bounds: Bounds<Pixels>,
-    prepaint: Range<PrepaintStateIndex>,
-    paint: Range<PaintIndex>,
-}
-
-/// What a list keeps of the frame it drew.
-#[derive(Default)]
-struct KeptRows {
-    frame: u64,
-    rows: FxHashMap<usize, KeptRow>,
-    mask: ContentMask<Pixels>,
-    hitbox_mask: ContentMask<Pixels>,
-    pointer: Point<Pixels>,
-    item_count: usize,
-    text_style: Option<TextStyle>,
 }
 
 /// A handle that reads and sets the scroll position of a [`UniformList`].
@@ -637,51 +611,26 @@ impl Element for UniformList {
                     let mask = (!window.in_scroll_layer())
                         .then(|| style.scroll_mask(bounds, window.rem_size()));
                     window.with_content_mask(mask, |window| {
-                        let mask = window.content_mask();
-                        let hitbox_mask = window.hitbox_mask();
-                        let pointer = window.mouse_position();
-                        let text_style = window.text_style();
+                        let next = KeptRows::begin(item_count, window);
                         let last = global_id
                             .map(|id| {
                                 window.with_element_state::<KeptRows, _>(id, |state, _| {
-                                    let mut state = state.unwrap_or_default();
-                                    (mem::take(&mut state), state)
+                                    (state.unwrap_or_default(), KeptRows::default())
                                 })
                             })
                             .unwrap_or_default();
-                        let keeps = keep_rows
-                            && !y_flipped
-                            && window.can_keep_rows(cx)
-                            && last.frame + 1 == window.frames_drawn
-                            && last.item_count == item_count
-                            && last.hitbox_mask == hitbox_mask
-                            && last.text_style.as_ref() == Some(&text_style);
+                        let keeps =
+                            keep_rows && !y_flipped && last.can_be_kept_in(&next, window, cx);
                         let scale = window.scale_factor();
                         let origin_of = |ix: usize| {
                             padded_bounds.origin
                                 + scroll_offset
                                 + point(Pixels::ZERO, item_height * ix)
                         };
-                        // Rows at the edge weren't painted whole, and rows under the pointer
-                        // may look another way there.
                         let kept = |ix: usize| {
-                            let row = last.rows.get(&ix).filter(|_| keeps)?;
-                            let delta = origin_of(ix) - row.bounds.origin;
-                            let whole = |pixels: Pixels| {
-                                let scaled = f32::from(pixels) * scale;
-                                (scaled - scaled.round()).abs() < 0.05
-                            };
-                            let moved = Bounds::new(row.bounds.origin + delta, row.bounds.size);
-                            let fits = row.bounds.intersect(&last.mask.bounds) == row.bounds;
-                            // Within a pixel, for rounding.
-                            let near = |bounds: Bounds<Pixels>, pointer: Point<Pixels>| {
-                                bounds.dilate(px(1.)).contains(&pointer)
-                            };
-                            let pointed_at = near(row.bounds, last.pointer)
-                                || near(row.bounds, pointer)
-                                || near(moved, pointer);
-                            (fits && !pointed_at && whole(delta.x) && whole(delta.y))
-                                .then(|| (row.clone(), delta))
+                            keeps
+                                .then(|| last.moved(ix, origin_of(ix), &next, scale))
+                                .flatten()
                         };
                         let mut missing: SmallVec<[(usize, AnyElement); 32]> = SmallVec::new();
                         let mut ix = visible_range.start;
@@ -708,17 +657,7 @@ impl Element for UniformList {
                         let mut missing = missing.into_iter().peekable();
                         for ix in visible_range.clone() {
                             if let Some((row, delta)) = kept(ix) {
-                                let start = window.prepaint_index();
-                                window.reuse_moved_prepaint(
-                                    row.prepaint.clone(),
-                                    delta,
-                                    hitbox_mask,
-                                );
-                                let row = KeptRow {
-                                    bounds: Bounds::new(row.bounds.origin + delta, row.bounds.size),
-                                    prepaint: start..window.prepaint_index(),
-                                    paint: row.paint,
-                                };
+                                let row = row.prepaint_moved(delta, window);
                                 frame_state.rows.push((ix, Row::Kept(row, delta)));
                                 continue;
                             }
@@ -736,47 +675,17 @@ impl Element for UniformList {
                                 AvailableSpace::Definite(available_width),
                                 AvailableSpace::Definite(item_height),
                             );
-                            let start = window.prepaint_index();
-                            let first_hitbox = window.next_frame.hitboxes.len();
-                            let pinned = mem::replace(&mut window.row_is_pinned, false);
-                            element.layout_as_root(available_space, window, cx);
-                            element.prepaint_at(origin_of(ix), window, cx);
-                            let end = window.prepaint_index();
-                            // A list inside this one counts for the row it's in.
-                            let own = mem::replace(&mut window.row_is_pinned, true);
-                            window.row_is_pinned = pinned || own;
-                            let masked = window.next_frame.hitboxes[first_hitbox..]
-                                .iter()
-                                .any(|hitbox| hitbox.content_mask != hitbox_mask);
-                            let pinned = own || masked || !start.same_windows(&end);
-                            frame_state.rows.push((
-                                ix,
-                                Row::Built {
-                                    element,
-                                    bounds: Bounds::new(
-                                        origin_of(ix),
-                                        size(available_width, item_height),
-                                    ),
-                                    prepaint: start..end,
-                                    pinned,
-                                },
-                            ));
-                        }
-                        frame_state.mask = last.mask;
-                        if let Some(id) = global_id {
-                            let frame = window.frames_drawn;
-                            window.with_element_state::<KeptRows, _>(id, |_, _| {
-                                let state = KeptRows {
-                                    frame,
-                                    rows: FxHashMap::default(),
-                                    mask,
-                                    hitbox_mask,
-                                    pointer,
-                                    item_count,
-                                    text_style: Some(text_style),
-                                };
-                                ((), state)
+                            let bounds =
+                                Bounds::new(origin_of(ix), size(available_width, item_height));
+                            let row = BuiltRow::prepaint(bounds, window, |window| {
+                                element.layout_as_root(available_space, window, cx);
+                                element.prepaint_at(bounds.origin, window, cx);
                             });
+                            frame_state.rows.push((ix, Row::Built(element, row)));
+                        }
+                        frame_state.mask = last.mask();
+                        if let Some(id) = global_id {
+                            window.with_element_state::<KeptRows, _>(id, |_, _| ((), next));
                         }
 
                         let bounds =
@@ -827,35 +736,12 @@ impl Element for UniformList {
             |_, window, cx| {
                 let mut rows = FxHashMap::default();
                 for (ix, row) in &mut request_layout.rows {
-                    let start = window.paint_index();
                     let kept = match row {
-                        Row::Built {
-                            element,
-                            bounds,
-                            prepaint,
-                            pinned,
-                        } => {
-                            element.paint(window, cx);
-                            let paint = start..window.paint_index();
-                            let can_move = !*pinned
-                                && paint.start.same_handlers(&paint.end)
-                                && window.next_frame.scene.can_move(paint.scene_range());
-                            can_move.then(|| KeptRow {
-                                bounds: *bounds,
-                                prepaint: prepaint.clone(),
-                                paint,
-                            })
+                        Row::Built(element, row) => {
+                            row.paint(window, |window| element.paint(window, cx))
                         }
                         Row::Kept(row, delta) => {
-                            window.reuse_moved_paint(
-                                row.paint.clone(),
-                                *delta,
-                                request_layout.mask,
-                            );
-                            Some(KeptRow {
-                                paint: start..window.paint_index(),
-                                ..row.clone()
-                            })
+                            Some(row.paint_moved(*delta, request_layout.mask, window))
                         }
                     };
                     if let Some(kept) = kept {
@@ -1309,52 +1195,71 @@ mod test {
             label: &'static str,
             keep: bool,
             tooltips: bool,
+            uneven: Option<gpui::ListState>,
+        }
+
+        /// Rows of an uneven list differ in height by this.
+        fn height(uneven: bool, ix: usize) -> Pixels {
+            px(if uneven {
+                20. + (ix % 3) as f32 * 7.
+            } else {
+                20.
+            })
         }
 
         impl Render for Files {
             fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
                 let (built, label, tooltips) = (self.built.clone(), self.label, self.tooltips);
                 let this = cx.entity();
-                uniform_list("files", 500, move |range, _, _| {
-                    range
-                        .map(|ix| {
-                            built.borrow_mut().push(ix);
-                            let this = this.clone();
-                            div()
-                                .id(ix)
-                                .flex()
-                                .h(px(20.))
-                                .w_full()
-                                .bg(gpui::rgb(0x202020 + ix as u32))
-                                .border_1()
-                                .shadow_sm()
-                                .hover_style(|style| style.bg(gpui::rgb(0xff0000)))
-                                .text_selectable(true)
-                                .on_click(move |_, _, cx| {
-                                    this.update(cx, |this, cx| {
-                                        this.clicked.push(ix);
-                                        cx.notify();
-                                    })
-                                })
-                                .when(tooltips, |this| {
-                                    this.tooltip(|_, cx| cx.new(|_| gpui::Empty).into())
-                                })
-                                .child(format!("{label} {ix}"))
-                                .child(
-                                    div()
-                                        .id("inner")
-                                        .size(px(10.))
-                                        .overflow_hidden()
-                                        .child(div().size(px(30.)).bg(gpui::rgb(ix as u32))),
-                                )
+                let uneven = self.uneven.is_some();
+                let row = move |ix: usize| {
+                    built.borrow_mut().push(ix);
+                    let this = this.clone();
+                    div()
+                        .id(ix)
+                        .flex()
+                        .h(height(uneven, ix))
+                        .w_full()
+                        .bg(gpui::rgb(0x202020 + ix as u32))
+                        .border_1()
+                        .shadow_sm()
+                        .hover_style(|style| style.bg(gpui::rgb(0xff0000)))
+                        .text_selectable(true)
+                        .on_click(move |_, _, cx| {
+                            this.update(cx, |this, cx| {
+                                this.clicked.push(ix);
+                                cx.notify();
+                            })
                         })
-                        .collect::<Vec<_>>()
+                        .when(tooltips, |this| {
+                            this.tooltip(|_, cx| cx.new(|_| gpui::Empty).into())
+                        })
+                        .child(format!("{label} {ix}"))
+                        .child(
+                            div()
+                                .id("inner")
+                                .size(px(10.))
+                                .overflow_hidden()
+                                .child(div().size(px(30.)).bg(gpui::rgb(ix as u32))),
+                        )
+                };
+                if let Some(state) = &self.uneven {
+                    return gpui::list(state.clone(), move |ix, _, _| row(ix).into_any_element())
+                        .keep_rows(self.keep)
+                        .smooth_scroll()
+                        .w(px(300.))
+                        .h(px(200.))
+                        .into_any_element();
+                }
+                uniform_list("files", 500, move |range, _, _| {
+                    range.map(&row).collect::<Vec<_>>()
                 })
                 .keep_rows(self.keep)
                 .smooth_scroll()
                 .track_scroll(&self.scroll)
                 .w(px(300.))
                 .h(px(200.))
+                .into_any_element()
             }
         }
 
@@ -1364,6 +1269,7 @@ mod test {
             cx: &mut TestAppContext,
             keep: bool,
             layers: bool,
+            uneven: bool,
         ) -> (Entity<Files>, Built, VisualTestContext) {
             let built = Built::default();
             let rows = built.clone();
@@ -1374,6 +1280,8 @@ mod test {
                 label: "file",
                 keep,
                 tooltips: false,
+                uneven: uneven
+                    .then(|| gpui::ListState::new(500, gpui::ListAlignment::Top, px(60.))),
             });
             let mut cx = cx.clone();
             let window = cx.window_handle();
@@ -1445,7 +1353,7 @@ mod test {
 
         #[gpui::test]
         fn scrolling_builds_only_new_rows(cx: &mut TestAppContext) {
-            let (_, built, mut cx) = open(cx, true, false);
+            let (_, built, mut cx) = open(cx, true, false, false);
             wheel(&mut cx, -40.);
             built.borrow_mut().clear();
             wheel(&mut cx, -40.);
@@ -1460,13 +1368,13 @@ mod test {
 
         #[gpui::test]
         fn it_can_be_turned_off(cx: &mut TestAppContext) {
-            let (_, built, mut list_off) = open(cx, false, false);
+            let (_, built, mut list_off) = open(cx, false, false, false);
             wheel(&mut list_off, -40.);
             built.borrow_mut().clear();
             wheel(&mut list_off, -40.);
             assert!(built.borrow().contains(&5));
 
-            let (_, built, mut window_off) = open(cx, true, false);
+            let (_, built, mut window_off) = open(cx, true, false, false);
             window_off.update(|window, _| window.set_keep_rows(false));
             window_off.run_until_parked();
             wheel(&mut window_off, -40.);
@@ -1477,7 +1385,7 @@ mod test {
 
         #[gpui::test]
         fn a_change_builds_every_row(cx: &mut TestAppContext) {
-            let (view, built, mut cx) = open(cx, true, false);
+            let (view, built, mut cx) = open(cx, true, false, false);
             wheel(&mut cx, -40.);
             built.borrow_mut().clear();
             view.update(&mut cx, |files, cx| {
@@ -1492,7 +1400,7 @@ mod test {
 
         #[gpui::test]
         fn kept_rows_are_clicked_where_they_are_seen(cx: &mut TestAppContext) {
-            let (view, _, mut cx) = open(cx, true, false);
+            let (view, _, mut cx) = open(cx, true, false, false);
             for _ in 0..3 {
                 wheel(&mut cx, -40.);
             }
@@ -1502,7 +1410,7 @@ mod test {
 
         #[gpui::test]
         fn rows_that_know_their_place_are_built_again(cx: &mut TestAppContext) {
-            let (view, built, mut cx) = open(cx, true, false);
+            let (view, built, mut cx) = open(cx, true, false, false);
             view.update(&mut cx, |files, cx| {
                 files.tooltips = true;
                 cx.notify();
@@ -1514,9 +1422,9 @@ mod test {
             assert!(built.borrow().contains(&6));
         }
 
-        fn assert_same_as_fresh(cx: &mut TestAppContext, layers: bool) {
-            let (kept_view, built, mut kept) = open(cx, true, layers);
-            let (fresh_view, _, mut fresh) = open(cx, false, layers);
+        fn assert_same_as_fresh(cx: &mut TestAppContext, layers: bool, uneven: bool) {
+            let (kept_view, built, mut kept) = open(cx, true, layers, uneven);
+            let (fresh_view, _, mut fresh) = open(cx, false, layers, uneven);
             let mut random = 12345u32;
             let mut next = |below: u32| {
                 random = random.wrapping_mul(1664525).wrapping_add(1013904223);
@@ -1565,12 +1473,37 @@ mod test {
 
         #[gpui::test]
         fn kept_rows_are_the_same_as_fresh_ones(cx: &mut TestAppContext) {
-            assert_same_as_fresh(cx, false);
+            assert_same_as_fresh(cx, false, false);
+        }
+
+        #[gpui::test]
+        fn kept_uneven_rows_are_the_same_as_fresh_ones(cx: &mut TestAppContext) {
+            assert_same_as_fresh(cx, false, true);
+        }
+
+        #[gpui::test]
+        fn kept_uneven_rows_in_layers_are_the_same_as_fresh_ones(cx: &mut TestAppContext) {
+            assert_same_as_fresh(cx, true, true);
+        }
+
+        #[gpui::test]
+        fn uneven_rows_are_kept_until_the_list_is_changed(cx: &mut TestAppContext) {
+            let (view, built, mut cx) = open(cx, true, false, true);
+            wheel(&mut cx, -40.);
+            built.borrow_mut().clear();
+            wheel(&mut cx, -40.);
+            assert!(built.borrow().len() <= 6, "{:?}", built.borrow());
+            // Without a notify, as the list is told itself.
+            let state = view.read_with(&cx, |files, _| files.uneven.clone().unwrap());
+            state.splice(0..1, 0);
+            built.borrow_mut().clear();
+            wheel(&mut cx, -1.);
+            assert!(built.borrow().len() >= 7, "{:?}", built.borrow());
         }
 
         #[gpui::test]
         fn kept_rows_in_layers_are_the_same_as_fresh_ones(cx: &mut TestAppContext) {
-            assert_same_as_fresh(cx, true);
+            assert_same_as_fresh(cx, true, false);
         }
     }
 }

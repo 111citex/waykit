@@ -1,5 +1,3 @@
-#[cfg(not(target_family = "wasm"))]
-use std::rc::Rc;
 use std::sync::Arc;
 
 use gpui::Scene;
@@ -93,7 +91,7 @@ impl WgpuRenderer {
         };
         let atlas = Arc::new(WgpuAtlas::from_context(context));
         Self::new_internal(
-            Some(Rc::clone(&gpu_context)),
+            Some(gpu_context.clone()),
             context,
             Some(surface),
             config,
@@ -158,17 +156,31 @@ impl WgpuRenderer {
             .texture
             .create_view(&wgpu::TextureViewDescriptor::default());
         let rendered = self.render_to_view(scene, &view);
-        if rendered {
-            frame.present();
+        drop(view);
+        let unpresented = if rendered {
+            match self.present(frame) {
+                Ok(()) => return true,
+                Err(frame) => frame,
+            }
         } else {
-            // Vulkan's native swapchain cannot release an acquired image just
-            // by dropping it. Repeated failed frames would exhaust its images
-            // and make subsequent acquisitions time out until a resize.
-            drop(view);
-            drop(frame);
-            self.reconfigure_surface();
+            frame
+        };
+        // Vulkan's native swapchain cannot release an acquired image just
+        // by dropping it. Repeated failed frames would exhaust its images
+        // and make subsequent acquisitions time out until a resize.
+        drop(unpresented);
+        self.reconfigure_surface();
+        false
+    }
+
+    /// Presents `frame`, or gives it back if the surface changed since it was painted.
+    fn present(&self, frame: wgpu::SurfaceTexture) -> Result<(), wgpu::SurfaceTexture> {
+        #[cfg(not(target_family = "wasm"))]
+        if let Some(threaded) = &self.threaded {
+            return threaded.present(frame);
         }
-        rendered
+        frame.present();
+        Ok(())
     }
 
     fn reconfigure_surface(&mut self) {
@@ -335,7 +347,7 @@ impl WgpuRenderer {
         };
 
         let config = self.target.recovery_config();
-        let gpu_context = Rc::clone(gpu_context);
+        let gpu_context = gpu_context.clone();
         let context_slot = gpu_context.borrow();
         let context = context_slot.as_ref().expect("context should exist");
         self.resources = None;
@@ -344,7 +356,7 @@ impl WgpuRenderer {
         let font_rasterization = self.rendering_params.font_rasterization;
         let subpixel_order = self.subpixel_order;
         let mut recovered = Self::new_internal(
-            Some(Rc::clone(&gpu_context)),
+            Some(gpu_context.clone()),
             context,
             Some(surface),
             config,
@@ -460,7 +472,7 @@ mod tests {
         layer: &metal::MetalLayerRef,
     ) -> anyhow::Result<WgpuRenderer> {
         WgpuRenderer::new_for_metal_layer(
-            Rc::clone(context),
+            context.clone(),
             layer,
             WgpuSurfaceConfig {
                 size: Size {

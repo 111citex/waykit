@@ -143,7 +143,16 @@ fn begin_frame(renderer: &mut WgpuRenderer) -> bool {
         if let Some(resources) = renderer.resources.as_mut() {
             resources.invalidate_intermediate_textures();
         }
-        renderer.atlas.clear();
+        #[cfg(not(target_family = "wasm"))]
+        let reset_elsewhere = renderer
+            .threaded
+            .as_ref()
+            .is_some_and(|threaded| threaded.request_atlas_reset());
+        #[cfg(target_family = "wasm")]
+        let reset_elsewhere = false;
+        if !reset_elsewhere {
+            renderer.atlas.clear();
+        }
         renderer.target.request_redraw();
         renderer.faults.consecutive_failed_frames = 0;
         return false;
@@ -154,6 +163,11 @@ fn begin_frame(renderer: &mut WgpuRenderer) -> bool {
 }
 
 fn prepare_atlas(renderer: &mut WgpuRenderer) {
+    #[cfg(not(target_family = "wasm"))]
+    if renderer.threaded.is_some() {
+        // The frame brought its own atlas, already uploaded.
+        return;
+    }
     renderer.atlas.capture_frame(&mut renderer.frame_atlas);
     let queue = renderer.resources().queue.clone();
     renderer.frame_atlas.flush_uploads(&queue);

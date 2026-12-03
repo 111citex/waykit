@@ -13,8 +13,6 @@ use gpui_render::shaders::interface as shader_interface;
 use smallvec::{SmallVec, smallvec};
 
 use crate::wgpu_atlas::AtlasFrame;
-use std::cell::RefCell;
-use std::rc::Rc;
 use std::sync::{Arc, Mutex};
 
 mod buffers;
@@ -30,6 +28,8 @@ mod resources;
 mod settings;
 mod surfaces;
 mod target;
+#[cfg(not(target_family = "wasm"))]
+mod threaded;
 
 #[cfg(all(feature = "test-support", not(target_family = "wasm")))]
 pub use headless::WgpuHeadlessRenderer;
@@ -38,9 +38,22 @@ use resources::{GlobalBufferLayout, ResourceMetadata, WgpuResources};
 use settings::RenderingParameters;
 pub use settings::{FontRasterizationSettings, SubpixelOrder, WgpuSurfaceConfig};
 use target::RenderTarget;
+#[cfg(not(target_family = "wasm"))]
+pub use threaded::ThreadedRenderer;
 
 /// Shared GPU context reference, used to coordinate device recovery across multiple windows.
-pub type GpuContext = Rc<RefCell<Option<WgpuContext>>>;
+#[derive(Clone, Default)]
+pub struct GpuContext(Arc<parking_lot::RwLock<Option<WgpuContext>>>);
+
+impl GpuContext {
+    pub fn borrow(&self) -> parking_lot::RwLockReadGuard<'_, Option<WgpuContext>> {
+        self.0.read_recursive()
+    }
+
+    pub fn borrow_mut(&self) -> parking_lot::RwLockWriteGuard<'_, Option<WgpuContext>> {
+        self.0.write()
+    }
+}
 
 struct GpuFaultState {
     pending_error: Arc<Mutex<Option<String>>>,
@@ -65,6 +78,9 @@ pub struct WgpuRenderer {
     atlas: Arc<WgpuAtlas>,
     /// The atlas as the frame being drawn needs it.
     frame_atlas: AtlasFrame,
+    /// Set when frames come from another thread, which then also captures their atlas.
+    #[cfg(not(target_family = "wasm"))]
+    threaded: Option<threaded::ThreadedFrame>,
     globals: GlobalBufferLayout,
     rendering_params: RenderingParameters,
     subpixel_order: SubpixelOrder,
@@ -125,6 +141,8 @@ impl WgpuRenderer {
             target,
             atlas,
             frame_atlas: AtlasFrame::default(),
+            #[cfg(not(target_family = "wasm"))]
+            threaded: None,
             globals,
             rendering_params,
             subpixel_order: SubpixelOrder::RedGreenBlue,

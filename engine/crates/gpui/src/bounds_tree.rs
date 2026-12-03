@@ -38,6 +38,10 @@ where
     search_stack: Vec<NonNull<Node<U>>>,
 }
 
+// SAFETY: `search_stack` is the only field that isn't `Send` by itself. Its pointers go to this
+// tree's own `nodes`, and are only used by the search that pushed them, which clears it first.
+unsafe impl<U> Send for BoundsTree<U> where U: Clone + Debug + Default + PartialEq + Send {}
+
 /// A node in the bounds tree.
 #[derive(Debug, Clone)]
 struct Node<U>

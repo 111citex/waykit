@@ -48,7 +48,7 @@ use gpui::{
     popup::PopupOptions,
     px, size,
 };
-use gpui_wgpu::{CompositorGpuHint, WgpuRenderer, WgpuSurfaceConfig, wgpu};
+use gpui_wgpu::{CompositorGpuHint, ThreadedRenderer, WgpuSurfaceConfig, wgpu};
 
 #[derive(Default)]
 pub(crate) struct Callbacks {
@@ -116,7 +116,7 @@ pub struct WaylandWindowState {
     outputs: HashMap<ObjectId, Output>,
     display: Option<(ObjectId, Output)>,
     globals: Globals,
-    renderer: WgpuRenderer,
+    renderer: ThreadedRenderer,
     bounds: Bounds<Pixels>,
     scale: f32,
     input_handler: Option<PlatformInputHandler>,
@@ -136,6 +136,9 @@ pub struct WaylandWindowState {
     pending_frame_callback: Option<wl_callback::WlCallback>,
     in_progress_configure: Option<InProgressConfigure>,
     resize_throttle: bool,
+    /// The newest configure that came while a frame was on its way, not acked yet. Applying it
+    /// then would make that frame too old to show, and a fast resize would starve.
+    deferred_configure: Option<(u32, Option<InProgressConfigure>)>,
     in_progress_window_controls: Option<WindowControls>,
     window_controls: WindowControls,
     client_inset: Option<Pixels>,
@@ -586,12 +589,14 @@ impl WaylandWindowState {
                 // Prefer Mailbox to avoid blocking. Falls back to FIFO if Mailbox is unsupported.
                 preferred_present_mode: Some(wgpu::PresentMode::Mailbox),
             };
-            WgpuRenderer::new(
+            let frame_ping = globals.frame_ping.clone();
+            ThreadedRenderer::new(
                 gpu_context,
                 &raw_window,
                 config,
                 compositor_gpu,
                 gpu_requirements,
+                move || frame_ping.ping(),
             )?
         };
 
@@ -645,6 +650,7 @@ impl WaylandWindowState {
             window_bounds: options.bounds,
             in_progress_configure: None,
             resize_throttle: false,
+            deferred_configure: None,
             client,
             appearance,
             handle,
@@ -987,6 +993,9 @@ impl WaylandWindowStatePtr {
         self.frame_loop.set(FrameLoop::Ticking);
         let mut state = self.state.borrow_mut();
         state.resize_throttle = false;
+        drop(state);
+        self.apply_deferred_configure();
+        let state = self.state.borrow();
         // GPUI may throttle this tick without calling draw, so leave the request
         // latched until a draw actually reaches the renderer.
         let force_render = state.redraw_requested;
@@ -1006,6 +1015,18 @@ impl WaylandWindowStatePtr {
         drop(callbacks);
 
         self.complete_frame();
+    }
+
+    /// Applies a configure that waited for a frame, unless one is on its way again.
+    fn apply_deferred_configure(&self) {
+        let serial = {
+            let state = self.state.borrow();
+            match &state.deferred_configure {
+                Some((serial, _)) if !state.resize_throttle => *serial,
+                _ => return,
+            }
+        };
+        self.handle_xdg_surface_event(xdg_surface::Event::Configure { serial });
     }
 
     fn complete_frame(&self) {
@@ -1028,7 +1049,7 @@ impl WaylandWindowStatePtr {
                     let callback = state.surface.frame(&state.globals.qh, state.surface.id());
                     state.pending_frame_callback = Some(callback);
                 }
-                state.surface.commit();
+                state.renderer.with_surface(|| state.surface.commit());
                 self.frame_loop.set(FrameLoop::AwaitingCallback);
                 return;
             }
@@ -1041,7 +1062,10 @@ impl WaylandWindowStatePtr {
             return;
         }
 
-        if frame_loop == FrameLoop::RescheduleRequested || state.redraw_requested {
+        if frame_loop == FrameLoop::RescheduleRequested
+            || state.redraw_requested
+            || state.deferred_configure.is_some()
+        {
             self.frame_loop.set(FrameLoop::RetryScheduled);
             let surface_id = state.surface.id();
             let client = state.client.clone();
@@ -1059,6 +1083,45 @@ impl WaylandWindowStatePtr {
         self.state.borrow_mut().pending_frame_callback = None;
         if self.frame_loop.get() == FrameLoop::AwaitingCallback {
             self.frame();
+        }
+    }
+
+    /// The render thread may have news: a frame that never reached the compositor gets no frame
+    /// callback.
+    pub fn render_feedback_fired(&self) {
+        let mut state = self.state.borrow_mut();
+        let mut needs_frame = state.renderer.needs_redraw();
+        if needs_frame {
+            state.redraw_requested = true;
+        }
+        let failed = state.renderer.take_failed_frame();
+        let stale = state.renderer.take_stale_frame();
+        if failed && stale && state.visible {
+            // Nothing is wrong with the surface, so don't commit its changes without a frame.
+            if self.frame_loop.get() == FrameLoop::AwaitingCallback {
+                self.frame_loop.set(FrameLoop::Parked);
+            }
+            state.redraw_requested = true;
+            needs_frame = true;
+        } else if failed && state.visible {
+            state.presentation = if state.renderer.has_presented() {
+                PresentationState::RetryAfterPresent
+            } else {
+                PresentationState::RetryBeforeFirstPresent
+            };
+            if self.frame_loop.get() == FrameLoop::AwaitingCallback {
+                self.frame_loop.set(FrameLoop::PresentationFailed);
+                drop(state);
+                self.complete_frame();
+                return;
+            }
+            // Another commit may have used up the callback, leaving the loop parked.
+            needs_frame = true;
+        }
+        drop(state);
+        self.apply_deferred_configure();
+        if needs_frame {
+            self.schedule_frame();
         }
     }
 
@@ -1140,17 +1203,27 @@ impl WaylandWindowStatePtr {
             }
             {
                 let mut state = self.state.borrow_mut();
+                let earlier = state
+                    .deferred_configure
+                    .take()
+                    .and_then(|(_, configure)| configure);
+                let configure = state.in_progress_configure.take().or(earlier);
+                let throttled = state.resize_throttle
+                    && configure
+                        .as_ref()
+                        .is_some_and(|configure| configure.resizing);
+                if throttled || state.renderer.frame_in_flight() {
+                    state.deferred_configure = Some((serial, configure));
+                    return;
+                }
 
-                if let Some(mut configure) = state.in_progress_configure.take() {
+                if let Some(mut configure) = configure {
                     let got_unmaximized = state.maximized && !configure.maximized;
                     state.fullscreen = configure.fullscreen;
                     state.maximized = configure.maximized;
                     state.tiling = configure.tiling;
                     // Limit interactive resizes to once per vblank
-                    if configure.resizing && state.resize_throttle {
-                        state.surface_state.ack_configure(serial);
-                        return;
-                    } else if configure.resizing {
+                    if configure.resizing {
                         state.resize_throttle = true;
                     }
                     if !configure.fullscreen && !configure.maximized {
@@ -1444,6 +1517,8 @@ impl WaylandWindowStatePtr {
 
                 // We use `PreferredBufferScale` instead to set the scale if it's available
                 if state.surface.version() < wl_surface::EVT_PREFERRED_BUFFER_SCALE_SINCE {
+                    // An old buffer may not be divisible by the new scale, a protocol error.
+                    state.renderer.invalidate_frames();
                     state.surface.set_buffer_scale(scale);
                     drop(state);
                     self.rescale(scale as f32);
@@ -1460,6 +1535,8 @@ impl WaylandWindowStatePtr {
 
                 // We use `PreferredBufferScale` instead to set the scale if it's available
                 if state.surface.version() < wl_surface::EVT_PREFERRED_BUFFER_SCALE_SINCE {
+                    // An old buffer may not be divisible by the new scale, a protocol error.
+                    state.renderer.invalidate_frames();
                     state.surface.set_buffer_scale(scale);
                     drop(state);
                     self.rescale(scale as f32);
@@ -1471,6 +1548,7 @@ impl WaylandWindowStatePtr {
             wl_surface::Event::PreferredBufferScale { factor } => {
                 // We use `WpFractionalScale` instead to set the scale if it's available
                 if state.globals.fractional_scale_manager.is_none() {
+                    state.renderer.invalidate_frames();
                     state.surface.set_buffer_scale(factor);
                     drop(state);
                     self.rescale(factor as f32);
@@ -1996,13 +2074,16 @@ impl PlatformWindow for WaylandWindow {
         if visible {
             // Remapping an xdg surface starts with an empty commit and a fresh configure cycle.
             state.prepare_to_map();
-            state.surface.commit();
+            state.renderer.with_surface(|| state.surface.commit());
         } else {
             // Attaching a null buffer unmaps an xdg surface without destroying its role objects.
             // The next map must wait for a new configure before presenting another buffer.
             state.pending_frame_callback.take();
-            state.surface.attach(None, 0, 0);
-            state.surface.commit();
+            state.renderer.discard_frames();
+            state.renderer.with_surface(|| {
+                state.surface.attach(None, 0, 0);
+                state.surface.commit();
+            });
             state.presentation = PresentationState::Unpresented;
             state.redraw_requested = true;
             self.0.frame_loop.set(FrameLoop::Unconfigured);
@@ -2202,7 +2283,7 @@ impl PlatformWindow for WaylandWindow {
         {
             // Commit to apply it immediately, otherwise it only takes effect
             // on the next frame.
-            state.surface.commit();
+            state.renderer.with_surface(|| state.surface.commit());
         }
     }
 
@@ -2211,7 +2292,7 @@ impl PlatformWindow for WaylandWindow {
         if state.surface_state.set_exclusive_edge(edge) {
             // Commit to apply it immediately, otherwise it only takes effect
             // on the next frame.
-            state.surface.commit();
+            state.renderer.with_surface(|| state.surface.commit());
         }
     }
 
@@ -2244,7 +2325,7 @@ impl PlatformWindow for WaylandWindow {
         // Commit so the new input region applies immediately. Otherwise it
         // waits for the next frame, which could be the very click we want to
         // allow passing through.
-        state.surface.commit();
+        state.renderer.with_surface(|| state.surface.commit());
     }
 
     fn window_decorations(&self) -> Decorations {

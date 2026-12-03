@@ -81,10 +81,17 @@ impl AtlasFrame {
 
     /// Takes over from `older`, which will never be drawn. Its uploads go first, since a later
     /// one may reuse the same space.
-    #[allow(dead_code)]
+    #[cfg(not(target_family = "wasm"))]
     pub(crate) fn take_uploads_from(&mut self, older: &mut AtlasFrame) {
         older.uploads.append(&mut self.uploads);
         std::mem::swap(&mut self.uploads, &mut older.uploads);
+    }
+
+    /// Lets go of the textures, keeping the buffers for another frame.
+    #[cfg(not(target_family = "wasm"))]
+    pub(crate) fn reset(&mut self) {
+        self.uploads.clear();
+        self.textures.clear();
     }
 }
 

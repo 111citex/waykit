@@ -1,7 +1,7 @@
 //! How a finished frame gets from the main thread to the render thread. There's
 //! one slot and the newest frame wins, so a render thread that falls behind skips frames
 //! instead of showing old ones late, and the main thread never waits for it.
-// Used by the render thread, which comes next.
+// `nudge` is for scroll layers, and browsers have no render thread.
 #![allow(dead_code)]
 
 use parking_lot::{Condvar, Mutex};

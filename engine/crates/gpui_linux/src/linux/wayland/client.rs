@@ -477,6 +477,7 @@ impl WaylandClientStatePtr {
             .cloned()
             .collect::<Vec<WaylandWindowStatePtr>>();
         for window in windows {
+            window.render_feedback_fired();
             window.scheduled_frame_fired();
         }
     }
@@ -869,7 +870,7 @@ impl WaylandClient {
             .unwrap();
 
         let compositor_gpu = detect_compositor_gpu();
-        let gpu_context = Rc::new(RefCell::new(None));
+        let gpu_context = GpuContext::default();
 
         let (frame_ping, frame_ping_source) =
             calloop::ping::make_ping().expect("Failed to create the frame ping");

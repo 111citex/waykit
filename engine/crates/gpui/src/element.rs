@@ -204,6 +204,13 @@ pub trait Element: 'static + IntoElement {
     /// [`std::panic::Location::caller`].
     fn source_location(&self) -> Option<&'static panic::Location<'static>>;
 
+    /// Whether what this element draws and listens to can be moved along with a row that's kept
+    /// while scrolling. That's so if it remembers nothing about where it is.
+    #[doc(hidden)]
+    fn moves_with_row(&self) -> bool {
+        false
+    }
+
     /// Requests a layout node from Taffy, and returns it with the state the later phases need.
     ///
     /// Describe the element's size and position rules here: build a [`Style`] and pass it to
@@ -683,6 +690,9 @@ impl<E: Element> Drawable<E> {
     }
 
     pub(crate) fn prepaint(&mut self, window: &mut Window, cx: &mut App) {
+        if !self.element.moves_with_row() {
+            window.row_is_pinned = true;
+        }
         match mem::take(&mut self.phase) {
             ElementDrawPhase::RequestLayout {
                 layout_id,
@@ -1123,6 +1133,10 @@ impl Element for AnyElement {
     type RequestLayoutState = ();
     type PrepaintState = ();
 
+    fn moves_with_row(&self) -> bool {
+        true
+    }
+
     fn id(&self) -> Option<ElementId> {
         None
     }
@@ -1197,6 +1211,10 @@ impl IntoElement for Empty {
 impl Element for Empty {
     type RequestLayoutState = ();
     type PrepaintState = ();
+
+    fn moves_with_row(&self) -> bool {
+        true
+    }
 
     fn id(&self) -> Option<ElementId> {
         None

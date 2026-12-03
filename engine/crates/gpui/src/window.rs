@@ -155,6 +155,8 @@ struct WindowInvalidatorInner {
     pub dirty: bool,
     pub draw_phase: DrawPhase,
     pub dirty_views: FxHashSet<EntityId>,
+    /// Something other than scrolling called for the next frame.
+    pub changed: bool,
     pub update_count: usize,
     #[cfg(feature = "profiler")]
     pub frame_dirty: FrameDirtyAccumulator,
@@ -187,6 +189,7 @@ impl WindowInvalidator {
                 dirty: true,
                 draw_phase: DrawPhase::None,
                 dirty_views: FxHashSet::default(),
+                changed: true,
                 update_count: 0,
                 #[cfg(feature = "profiler")]
                 frame_dirty: FrameDirtyAccumulator::default(),
@@ -198,6 +201,7 @@ impl WindowInvalidator {
     pub fn invalidate_view(&self, entity: EntityId, cx: &mut App) -> bool {
         let mut inner = self.inner.borrow_mut();
         inner.update_count += 1;
+        inner.changed = true;
         inner.dirty_views.insert(entity);
         if inner.draw_phase == DrawPhase::None {
             #[cfg(feature = "profiler")]
@@ -290,6 +294,10 @@ impl WindowInvalidator {
 
     pub fn take_views(&self) -> FxHashSet<EntityId> {
         mem::take(&mut self.inner.borrow_mut().dirty_views)
+    }
+
+    pub fn set_changed(&self, changed: bool) -> bool {
+        mem::replace(&mut self.inner.borrow_mut().changed, changed)
     }
 
     pub fn replace_views(&self, views: FxHashSet<EntityId>) {
@@ -1205,6 +1213,32 @@ pub(crate) struct PaintIndex {
     line_layout_index: LineLayoutIndex,
 }
 
+impl PrepaintStateIndex {
+    /// Whether no tooltips or deferred draws came in between.
+    pub(crate) fn same_windows(&self, other: &Self) -> bool {
+        self.tooltips_index == other.tooltips_index
+            && self.deferred_draws_index == other.deferred_draws_index
+    }
+}
+
+impl PaintIndex {
+    /// Whether no input handlers or pointer observers came in between.
+    pub(crate) fn same_handlers(&self, other: &Self) -> bool {
+        self.input_handlers_index == other.input_handlers_index
+            && self.pointer_observers_index == other.pointer_observers_index
+    }
+}
+
+pub(crate) trait SceneRange {
+    fn scene_range(&self) -> Range<usize>;
+}
+
+impl SceneRange for Range<PaintIndex> {
+    fn scene_range(&self) -> Range<usize> {
+        self.start.scene_index..self.end.scene_index
+    }
+}
+
 impl Frame {
     pub(crate) fn new(dispatch_tree: DispatchTree) -> Self {
         Frame {
@@ -1410,6 +1444,13 @@ pub struct Window {
     long_press_timer: Option<Task<()>>,
     long_press_capture: Option<EntityId>,
     pub(crate) refreshing: bool,
+    /// Nothing but scrolling called for the frame being drawn.
+    pub(crate) only_scrolled: bool,
+    pub(crate) frames_drawn: u64,
+    transactions: usize,
+    /// Something in the row being prepainted can't be moved as it is.
+    pub(crate) row_is_pinned: bool,
+    pub(crate) keep_rows: bool,
     pub(crate) activation_observers: SubscriberSet<(), AnyObserver>,
     pub(crate) focus: Option<FocusId>,
     focus_enabled: bool,
@@ -2170,6 +2211,11 @@ impl Window {
             long_press_timer: None,
             long_press_capture: None,
             refreshing: false,
+            only_scrolled: false,
+            frames_drawn: 0,
+            transactions: 0,
+            row_is_pinned: false,
+            keep_rows: !std::env::var("GPUI_KEEP_ROWS").is_ok_and(|value| value == "0"),
             activation_observers: SubscriberSet::new(),
             focus: None,
             focus_enabled: true,
@@ -3280,6 +3326,8 @@ impl Window {
         let arena_scope = ElementArenaScope::enter(&cx.element_arena);
 
         self.invalidate_entities();
+        self.frames_drawn += 1;
+        self.only_scrolled = !self.invalidator.set_changed(false) && !self.refreshing;
         // Lists catch up with the render thread first, so this frame sees them where they are.
         let scale_factor = self.scale_factor();
         for entry in self.live_scrolls.values() {
@@ -4244,6 +4292,101 @@ impl Window {
         }
     }
 
+    /// Has `view` drawn again for scrolling alone, so that rows can be kept.
+    pub(crate) fn notify_scrolled(&self, view: EntityId, cx: &mut App) {
+        let changed = self.invalidator.set_changed(false);
+        cx.notify(view);
+        self.invalidator.set_changed(changed);
+    }
+
+    /// Sets whether lists in this window keep rows while scrolling. On unless
+    /// `GPUI_KEEP_ROWS=0`.
+    ///
+    /// Rows are kept when nothing but scrolling called for a frame. Rows that read what changes
+    /// without a `notify` need this off, or [`UniformList::keep_rows`](crate::UniformList::keep_rows).
+    pub fn set_keep_rows(&mut self, keep: bool) {
+        self.keep_rows = keep;
+        self.refresh();
+    }
+
+    /// Whether rows can be kept in the frame being drawn.
+    pub(crate) fn can_keep_rows(&self, cx: &App) -> bool {
+        self.keep_rows
+            && self.only_scrolled
+            && self.transactions == 0
+            && !cx.has_active_drag()
+            && !self.a11y.is_active()
+            && !self.is_inspector_picking(cx)
+    }
+
+    /// The content mask that hitboxes get here.
+    pub(crate) fn hitbox_mask(&self) -> ContentMask<Pixels> {
+        let mut mask = self.content_mask();
+        if let Some(clip) = &self.scroll_layer_clip {
+            mask.bounds = mask.bounds.intersect(clip);
+        }
+        mask
+    }
+
+    /// Like [`Self::reuse_prepaint`], for something that moved by `delta`.
+    pub(crate) fn reuse_moved_prepaint(
+        &mut self,
+        range: Range<PrepaintStateIndex>,
+        delta: Point<Pixels>,
+        mask: ContentMask<Pixels>,
+    ) {
+        let first = self.next_frame.hitboxes.len();
+        self.reuse_prepaint(range);
+        for hitbox in &mut self.next_frame.hitboxes[first..] {
+            hitbox.bounds.origin += delta;
+            hitbox.content_mask = mask;
+            if let Some(fragments) = &mut hitbox.fragments {
+                *fragments = fragments
+                    .iter()
+                    .map(|bounds| Bounds::new(bounds.origin + delta, bounds.size))
+                    .collect();
+            }
+        }
+    }
+
+    /// Like [`Self::reuse_paint`], for something that moved by `delta` in the same mask.
+    pub(crate) fn reuse_moved_paint(
+        &mut self,
+        range: Range<PaintIndex>,
+        delta: Point<Pixels>,
+        old_mask: ContentMask<Pixels>,
+    ) {
+        let scale = self.scale_factor();
+        let first_text = self.next_frame.selectable_texts.len();
+        let scene = range.start.scene_index..range.end.scene_index;
+        let mut rest = range;
+        rest.end.scene_index = rest.start.scene_index;
+        self.reuse_paint(rest);
+        let old = self.scaled_mask(old_mask);
+        let new = self.scaled_mask(self.content_mask());
+        self.next_frame.scene.replay_moved(
+            scene,
+            &self.rendered_frame.scene,
+            delta.map(|delta| ScaledPixels((delta.0 * scale).round())),
+            &old,
+            &new,
+        );
+        let mask = self.hitbox_mask();
+        for text in &mut self.next_frame.selectable_texts[first_text..] {
+            text.bounds.origin += delta;
+            text.origin += delta;
+            text.hitbox.bounds.origin += delta;
+            text.hitbox.content_mask = mask;
+        }
+    }
+
+    fn scaled_mask(&self, mask: ContentMask<Pixels>) -> ContentMask<ScaledPixels> {
+        ContentMask {
+            bounds: self.cover_bounds(mask.bounds),
+            fade_out: mask.fade_out.scale(self.scale_factor()),
+        }
+    }
+
     /// Has the frame being made presented, so that the platform's frames pace what's going on.
     pub(crate) fn present_this_frame(&self) {
         self.needs_present.set(true);
@@ -4389,7 +4532,9 @@ impl Window {
     pub fn transact<T, U>(&mut self, f: impl FnOnce(&mut Self) -> Result<T, U>) -> Result<T, U> {
         self.invalidator.debug_assert_prepaint();
         let index = self.prepaint_index();
+        self.transactions += 1;
         let result = f(self);
+        self.transactions -= 1;
         if result.is_err() {
             self.next_frame.hitboxes.truncate(index.hitboxes_index);
             self.next_frame

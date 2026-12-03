@@ -255,6 +255,10 @@ impl Element for &'static str {
     type RequestLayoutState = TextLayout;
     type PrepaintState = ();
 
+    fn moves_with_row(&self) -> bool {
+        true
+    }
+
     fn id(&self) -> Option<ElementId> {
         None
     }
@@ -328,6 +332,10 @@ impl IntoElement for Cow<'static, str> {
 impl Element for SharedString {
     type RequestLayoutState = TextLayout;
     type PrepaintState = ();
+
+    fn moves_with_row(&self) -> bool {
+        true
+    }
 
     fn id(&self) -> Option<ElementId> {
         None
@@ -629,6 +637,10 @@ impl StyledText {
 impl Element for StyledText {
     type RequestLayoutState = ();
     type PrepaintState = ();
+
+    fn moves_with_row(&self) -> bool {
+        true
+    }
 
     fn id(&self) -> Option<ElementId> {
         None

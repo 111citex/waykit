@@ -375,6 +375,10 @@ impl Element for Img {
     type RequestLayoutState = ImgLayoutState;
     type PrepaintState = Option<Hitbox>;
 
+    fn moves_with_row(&self) -> bool {
+        self.interactivity.moves_with_row()
+    }
+
     fn id(&self) -> Option<ElementId> {
         self.interactivity.element_id.clone()
     }

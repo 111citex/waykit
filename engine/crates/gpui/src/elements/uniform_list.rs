@@ -7,13 +7,17 @@
 //! The [lists and scrolling guide](crate::_documentation::guides::lists_and_scrolling) compares
 //! both list elements and shows how to keep their state on a view.
 
+use crate::window::SceneRange as _;
 use crate::{
     AnyElement, App, AvailableSpace, Bounds, Element, ElementId, Entity, GlobalElementId, Hitbox,
     InspectorElementId, InteractiveElement, Interactivity, IntoElement, IsZero, LayoutId,
     ListSizingBehavior, Overflow, Pixels, Point, ScrollHandle, Size, StyleRefinement, Styled,
     Window, point, px, size,
 };
+use crate::{ContentMask, PaintIndex, PrepaintStateIndex, TextStyle};
+use collections::FxHashMap;
 use smallvec::SmallVec;
+use std::mem;
 use std::{cell::RefCell, cmp, ops::Range, rc::Rc};
 
 use super::ListHorizontalSizingBehavior;
@@ -101,6 +105,7 @@ where
         scroll_handle: None,
         sizing_behavior: ListSizingBehavior::default(),
         horizontal_sizing_behavior: ListHorizontalSizingBehavior::default(),
+        keep_rows: true,
     }
 }
 
@@ -118,12 +123,44 @@ pub struct UniformList {
     scroll_handle: Option<UniformListScrollHandle>,
     sizing_behavior: ListSizingBehavior,
     horizontal_sizing_behavior: ListHorizontalSizingBehavior,
+    keep_rows: bool,
 }
 
 /// The rows and decorations that a [`UniformList`] lays out for one frame. You don't construct it.
 pub struct UniformListFrameState {
-    items: SmallVec<[AnyElement; 32]>,
+    rows: SmallVec<[(usize, Row); 32]>,
     decorations: SmallVec<[AnyElement; 2]>,
+    mask: ContentMask<Pixels>,
+}
+
+enum Row {
+    Built {
+        element: AnyElement,
+        bounds: Bounds<Pixels>,
+        prepaint: Range<PrepaintStateIndex>,
+        pinned: bool,
+    },
+    Kept(KeptRow, Point<Pixels>),
+}
+
+/// A row as the last frame drew it.
+#[derive(Clone)]
+struct KeptRow {
+    bounds: Bounds<Pixels>,
+    prepaint: Range<PrepaintStateIndex>,
+    paint: Range<PaintIndex>,
+}
+
+/// What a list keeps of the frame it drew.
+#[derive(Default)]
+struct KeptRows {
+    frame: u64,
+    rows: FxHashMap<usize, KeptRow>,
+    mask: ContentMask<Pixels>,
+    hitbox_mask: ContentMask<Pixels>,
+    pointer: Point<Pixels>,
+    item_count: usize,
+    text_style: Option<TextStyle>,
 }
 
 /// A handle that reads and sets the scroll position of a [`UniformList`].
@@ -425,8 +462,9 @@ impl Element for UniformList {
         (
             layout_id,
             UniformListFrameState {
-                items: SmallVec::new(),
+                rows: SmallVec::new(),
                 decorations: SmallVec::new(),
+                mask: ContentMask::default(),
             },
         )
     }
@@ -481,6 +519,8 @@ impl Element for UniformList {
             handle.deferred_scroll_to_item.take()
         });
 
+        let (keep_rows, item_count) = (self.keep_rows, self.item_count);
+        let render_items = &self.render_items;
         self.interactivity.prepaint(
             global_id,
             inspector_id,
@@ -593,25 +633,100 @@ impl Element for UniformList {
                     let visible_range = first_visible_element_ix
                         ..cmp::min(last_visible_element_ix, self.item_count);
 
-                    let items = if y_flipped {
-                        let flipped_range = self.item_count.saturating_sub(visible_range.end)
-                            ..self.item_count.saturating_sub(visible_range.start);
-                        let mut items = (self.render_items)(flipped_range, window, cx);
-                        items.reverse();
-                        items
-                    } else {
-                        (self.render_items)(visible_range.clone(), window, cx)
-                    };
-
                     // A layer is masked already, further out.
                     let mask = (!window.in_scroll_layer())
                         .then(|| style.scroll_mask(bounds, window.rem_size()));
                     window.with_content_mask(mask, |window| {
-                        for (mut item, ix) in items.into_iter().zip(visible_range.clone()) {
-                            let item_origin = padded_bounds.origin
+                        let mask = window.content_mask();
+                        let hitbox_mask = window.hitbox_mask();
+                        let pointer = window.mouse_position();
+                        let text_style = window.text_style();
+                        let last = global_id
+                            .map(|id| {
+                                window.with_element_state::<KeptRows, _>(id, |state, _| {
+                                    let mut state = state.unwrap_or_default();
+                                    (mem::take(&mut state), state)
+                                })
+                            })
+                            .unwrap_or_default();
+                        let keeps = keep_rows
+                            && !y_flipped
+                            && window.can_keep_rows(cx)
+                            && last.frame + 1 == window.frames_drawn
+                            && last.item_count == item_count
+                            && last.hitbox_mask == hitbox_mask
+                            && last.text_style.as_ref() == Some(&text_style);
+                        let scale = window.scale_factor();
+                        let origin_of = |ix: usize| {
+                            padded_bounds.origin
                                 + scroll_offset
-                                + point(Pixels::ZERO, item_height * ix);
-
+                                + point(Pixels::ZERO, item_height * ix)
+                        };
+                        // Rows at the edge weren't painted whole, and rows under the pointer
+                        // may look another way there.
+                        let kept = |ix: usize| {
+                            let row = last.rows.get(&ix).filter(|_| keeps)?;
+                            let delta = origin_of(ix) - row.bounds.origin;
+                            let whole = |pixels: Pixels| {
+                                let scaled = f32::from(pixels) * scale;
+                                (scaled - scaled.round()).abs() < 0.05
+                            };
+                            let moved = Bounds::new(row.bounds.origin + delta, row.bounds.size);
+                            let fits = row.bounds.intersect(&last.mask.bounds) == row.bounds;
+                            // Within a pixel, for rounding.
+                            let near = |bounds: Bounds<Pixels>, pointer: Point<Pixels>| {
+                                bounds.dilate(px(1.)).contains(&pointer)
+                            };
+                            let pointed_at = near(row.bounds, last.pointer)
+                                || near(row.bounds, pointer)
+                                || near(moved, pointer);
+                            (fits && !pointed_at && whole(delta.x) && whole(delta.y))
+                                .then(|| (row.clone(), delta))
+                        };
+                        let mut missing: SmallVec<[(usize, AnyElement); 32]> = SmallVec::new();
+                        let mut ix = visible_range.start;
+                        while ix < visible_range.end {
+                            if kept(ix).is_some() {
+                                ix += 1;
+                                continue;
+                            }
+                            let start = ix;
+                            while ix < visible_range.end && kept(ix).is_none() {
+                                ix += 1;
+                            }
+                            let items = if y_flipped {
+                                let flipped =
+                                    item_count.saturating_sub(ix)..item_count.saturating_sub(start);
+                                let mut items = (render_items)(flipped, window, cx);
+                                items.reverse();
+                                items
+                            } else {
+                                (render_items)(start..ix, window, cx)
+                            };
+                            missing.extend((start..ix).zip(items));
+                        }
+                        let mut missing = missing.into_iter().peekable();
+                        for ix in visible_range.clone() {
+                            if let Some((row, delta)) = kept(ix) {
+                                let start = window.prepaint_index();
+                                window.reuse_moved_prepaint(
+                                    row.prepaint.clone(),
+                                    delta,
+                                    hitbox_mask,
+                                );
+                                let row = KeptRow {
+                                    bounds: Bounds::new(row.bounds.origin + delta, row.bounds.size),
+                                    prepaint: start..window.prepaint_index(),
+                                    paint: row.paint,
+                                };
+                                frame_state.rows.push((ix, Row::Kept(row, delta)));
+                                continue;
+                            }
+                            let Some((_, mut element)) =
+                                missing.next_if(|(missing, _)| *missing == ix)
+                            else {
+                                continue;
+                            };
                             let available_width = if can_scroll_horizontally {
                                 padded_bounds.size.width + scroll_offset.x.abs()
                             } else {
@@ -621,9 +736,47 @@ impl Element for UniformList {
                                 AvailableSpace::Definite(available_width),
                                 AvailableSpace::Definite(item_height),
                             );
-                            item.layout_as_root(available_space, window, cx);
-                            item.prepaint_at(item_origin, window, cx);
-                            frame_state.items.push(item);
+                            let start = window.prepaint_index();
+                            let first_hitbox = window.next_frame.hitboxes.len();
+                            let pinned = mem::replace(&mut window.row_is_pinned, false);
+                            element.layout_as_root(available_space, window, cx);
+                            element.prepaint_at(origin_of(ix), window, cx);
+                            let end = window.prepaint_index();
+                            // A list inside this one counts for the row it's in.
+                            let own = mem::replace(&mut window.row_is_pinned, true);
+                            window.row_is_pinned = pinned || own;
+                            let masked = window.next_frame.hitboxes[first_hitbox..]
+                                .iter()
+                                .any(|hitbox| hitbox.content_mask != hitbox_mask);
+                            let pinned = own || masked || !start.same_windows(&end);
+                            frame_state.rows.push((
+                                ix,
+                                Row::Built {
+                                    element,
+                                    bounds: Bounds::new(
+                                        origin_of(ix),
+                                        size(available_width, item_height),
+                                    ),
+                                    prepaint: start..end,
+                                    pinned,
+                                },
+                            ));
+                        }
+                        frame_state.mask = last.mask;
+                        if let Some(id) = global_id {
+                            let frame = window.frames_drawn;
+                            window.with_element_state::<KeptRows, _>(id, |_, _| {
+                                let state = KeptRows {
+                                    frame,
+                                    rows: FxHashMap::default(),
+                                    mask,
+                                    hitbox_mask,
+                                    pointer,
+                                    item_count,
+                                    text_style: Some(text_style),
+                                };
+                                ((), state)
+                            });
                         }
 
                         let bounds =
@@ -672,8 +825,49 @@ impl Element for UniformList {
             window,
             cx,
             |_, window, cx| {
-                for item in &mut request_layout.items {
-                    item.paint(window, cx);
+                let mut rows = FxHashMap::default();
+                for (ix, row) in &mut request_layout.rows {
+                    let start = window.paint_index();
+                    let kept = match row {
+                        Row::Built {
+                            element,
+                            bounds,
+                            prepaint,
+                            pinned,
+                        } => {
+                            element.paint(window, cx);
+                            let paint = start..window.paint_index();
+                            let can_move = !*pinned
+                                && paint.start.same_handlers(&paint.end)
+                                && window.next_frame.scene.can_move(paint.scene_range());
+                            can_move.then(|| KeptRow {
+                                bounds: *bounds,
+                                prepaint: prepaint.clone(),
+                                paint,
+                            })
+                        }
+                        Row::Kept(row, delta) => {
+                            window.reuse_moved_paint(
+                                row.paint.clone(),
+                                *delta,
+                                request_layout.mask,
+                            );
+                            Some(KeptRow {
+                                paint: start..window.paint_index(),
+                                ..row.clone()
+                            })
+                        }
+                    };
+                    if let Some(kept) = kept {
+                        rows.insert(*ix, kept);
+                    }
+                }
+                if let Some(id) = global_id {
+                    window.with_element_state::<KeptRows, _>(id, |state, _| {
+                        let mut state = state.unwrap_or_default();
+                        state.rows = rows;
+                        ((), state)
+                    });
                 }
                 for decoration in &mut request_layout.decorations {
                     decoration.paint(window, cx);
@@ -858,6 +1052,14 @@ impl UniformList {
             AvailableSpace::MinContent,
         );
         item_to_measure.layout_as_root(available_space, window, cx)
+    }
+
+    /// Sets whether rows are kept while scrolling, rather than built again. On by default.
+    ///
+    /// Turn it off if rows show something that changes without a `notify`.
+    pub fn keep_rows(mut self, keep: bool) -> Self {
+        self.keep_rows = keep;
+        self
     }
 
     /// Makes the mouse wheel, Page Up and Page Down glide instead of jump. See
@@ -1089,6 +1291,286 @@ mod test {
                 assert_eq!(view.index, ix);
                 assert_eq!(view.visible_range, ix..ix + 10);
             })
+        }
+    }
+
+    mod keeping {
+        use crate::{
+            self as gpui, Bounds, Context, Entity, Modifiers, Pixels, Point, Render,
+            ScrollWheelEvent, TestAppContext, UniformListScrollHandle, VisualTestContext, Window,
+            div, point, prelude::*, px, uniform_list,
+        };
+        use std::{cell::RefCell, rc::Rc};
+
+        struct Files {
+            scroll: UniformListScrollHandle,
+            built: Rc<RefCell<Vec<usize>>>,
+            clicked: Vec<usize>,
+            label: &'static str,
+            keep: bool,
+            tooltips: bool,
+        }
+
+        impl Render for Files {
+            fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+                let (built, label, tooltips) = (self.built.clone(), self.label, self.tooltips);
+                let this = cx.entity();
+                uniform_list("files", 500, move |range, _, _| {
+                    range
+                        .map(|ix| {
+                            built.borrow_mut().push(ix);
+                            let this = this.clone();
+                            div()
+                                .id(ix)
+                                .flex()
+                                .h(px(20.))
+                                .w_full()
+                                .bg(gpui::rgb(0x202020 + ix as u32))
+                                .border_1()
+                                .shadow_sm()
+                                .hover_style(|style| style.bg(gpui::rgb(0xff0000)))
+                                .text_selectable(true)
+                                .on_click(move |_, _, cx| {
+                                    this.update(cx, |this, cx| {
+                                        this.clicked.push(ix);
+                                        cx.notify();
+                                    })
+                                })
+                                .when(tooltips, |this| {
+                                    this.tooltip(|_, cx| cx.new(|_| gpui::Empty).into())
+                                })
+                                .child(format!("{label} {ix}"))
+                                .child(
+                                    div()
+                                        .id("inner")
+                                        .size(px(10.))
+                                        .overflow_hidden()
+                                        .child(div().size(px(30.)).bg(gpui::rgb(ix as u32))),
+                                )
+                        })
+                        .collect::<Vec<_>>()
+                })
+                .keep_rows(self.keep)
+                .smooth_scroll()
+                .track_scroll(&self.scroll)
+                .w(px(300.))
+                .h(px(200.))
+            }
+        }
+
+        type Built = Rc<RefCell<Vec<usize>>>;
+
+        fn open(
+            cx: &mut TestAppContext,
+            keep: bool,
+            layers: bool,
+        ) -> (Entity<Files>, Built, VisualTestContext) {
+            let built = Built::default();
+            let rows = built.clone();
+            let (view, cx) = cx.add_window_view(move |_, _| Files {
+                scroll: UniformListScrollHandle::new(),
+                built: rows,
+                clicked: Vec::new(),
+                label: "file",
+                keep,
+                tooltips: false,
+            });
+            let mut cx = cx.clone();
+            let window = cx.window_handle();
+            cx.test_window(window).set_supports_scroll_layers(layers);
+            cx.update(|window, _| window.refresh());
+            cx.run_until_parked();
+            (view, built, cx)
+        }
+
+        fn wheel(cx: &mut VisualTestContext, delta: f32) {
+            cx.simulate_event(ScrollWheelEvent {
+                position: point(px(290.), px(100.)),
+                delta: gpui::ScrollDelta::Pixels(point(px(0.), px(delta))),
+                ..Default::default()
+            });
+        }
+
+        fn point_at(cx: &mut VisualTestContext, position: Point<Pixels>) {
+            cx.simulate_mouse_move(position, None, Modifiers::default());
+        }
+
+        /// Everything drawn and everything that can be pointed at.
+        fn shown(
+            cx: &mut VisualTestContext,
+        ) -> (Vec<String>, Vec<(Bounds<Pixels>, Bounds<Pixels>)>) {
+            cx.update(|window, _| {
+                // As it's shown: with the layers in their places.
+                let mut scene = crate::Scene::default();
+                window.rendered_frame.scene.copy_for_rendering(&mut scene);
+                scene.compose_scroll_layers();
+                let mut drawn: Vec<String> = Vec::new();
+                drawn.extend(scene.quads.iter().map(|quad| {
+                    format!(
+                        "quad {:?} {:?} {:?}",
+                        quad.bounds.intersect(&quad.content_mask.bounds),
+                        quad.bounds,
+                        quad.background
+                    )
+                }));
+                drawn.extend(scene.shadows.iter().map(|shadow| {
+                    format!(
+                        "shadow {:?} {:?} {:?}",
+                        shadow.bounds, shadow.element_bounds, shadow.content_mask
+                    )
+                }));
+                drawn.extend(scene.monochrome_sprites.iter().map(|sprite| {
+                    format!(
+                        "glyph {:?} {:?} {:?}",
+                        sprite.bounds, sprite.content_mask, sprite.tile.tile_id
+                    )
+                }));
+                drawn.sort();
+                let mut hitboxes: Vec<_> = window
+                    .rendered_frame
+                    .hitboxes
+                    .iter()
+                    .map(|hitbox| {
+                        // Moving a row many times leaves float crumbs.
+                        let round = |bounds: Bounds<Pixels>| {
+                            bounds.map(|pixels| px((f32::from(pixels) * 100.).round() / 100.))
+                        };
+                        (round(hitbox.bounds), round(hitbox.content_mask.bounds))
+                    })
+                    .collect();
+                hitboxes.sort_by(|a, b| format!("{a:?}").cmp(&format!("{b:?}")));
+                (drawn, hitboxes)
+            })
+        }
+
+        #[gpui::test]
+        fn scrolling_builds_only_new_rows(cx: &mut TestAppContext) {
+            let (_, built, mut cx) = open(cx, true, false);
+            wheel(&mut cx, -40.);
+            built.borrow_mut().clear();
+            wheel(&mut cx, -40.);
+            let mut rows = built.borrow().clone();
+            rows.sort();
+            rows.dedup();
+            // Row 0 is measured each frame, and the pointer is between rows.
+            assert!(rows.contains(&12) && rows.contains(&13), "{rows:?}");
+            assert!(rows.len() <= 7, "{rows:?}");
+            assert!(!rows.contains(&5), "{rows:?}");
+        }
+
+        #[gpui::test]
+        fn it_can_be_turned_off(cx: &mut TestAppContext) {
+            let (_, built, mut list_off) = open(cx, false, false);
+            wheel(&mut list_off, -40.);
+            built.borrow_mut().clear();
+            wheel(&mut list_off, -40.);
+            assert!(built.borrow().contains(&5));
+
+            let (_, built, mut window_off) = open(cx, true, false);
+            window_off.update(|window, _| window.set_keep_rows(false));
+            window_off.run_until_parked();
+            wheel(&mut window_off, -40.);
+            built.borrow_mut().clear();
+            wheel(&mut window_off, -40.);
+            assert!(built.borrow().contains(&5));
+        }
+
+        #[gpui::test]
+        fn a_change_builds_every_row(cx: &mut TestAppContext) {
+            let (view, built, mut cx) = open(cx, true, false);
+            wheel(&mut cx, -40.);
+            built.borrow_mut().clear();
+            view.update(&mut cx, |files, cx| {
+                files.label = "changed";
+                cx.notify();
+            });
+            wheel(&mut cx, -40.);
+            for ix in 4..13 {
+                assert!(built.borrow().contains(&ix), "row {ix} was kept");
+            }
+        }
+
+        #[gpui::test]
+        fn kept_rows_are_clicked_where_they_are_seen(cx: &mut TestAppContext) {
+            let (view, _, mut cx) = open(cx, true, false);
+            for _ in 0..3 {
+                wheel(&mut cx, -40.);
+            }
+            cx.simulate_click(point(px(50.), px(50.)), Modifiers::default());
+            assert_eq!(view.read_with(&cx, |files, _| files.clicked.clone()), [8]);
+        }
+
+        #[gpui::test]
+        fn rows_that_know_their_place_are_built_again(cx: &mut TestAppContext) {
+            let (view, built, mut cx) = open(cx, true, false);
+            view.update(&mut cx, |files, cx| {
+                files.tooltips = true;
+                cx.notify();
+            });
+            cx.run_until_parked();
+            wheel(&mut cx, -40.);
+            built.borrow_mut().clear();
+            wheel(&mut cx, -40.);
+            assert!(built.borrow().contains(&6));
+        }
+
+        fn assert_same_as_fresh(cx: &mut TestAppContext, layers: bool) {
+            let (kept_view, built, mut kept) = open(cx, true, layers);
+            let (fresh_view, _, mut fresh) = open(cx, false, layers);
+            let mut random = 12345u32;
+            let mut next = |below: u32| {
+                random = random.wrapping_mul(1664525).wrapping_add(1013904223);
+                (random >> 8) % below
+            };
+            let mut skipped = 0;
+            for step in 0..400 {
+                let action = next(12);
+                let (a, b) = (next(600) as f32, next(300) as f32);
+                let before = built.borrow().len();
+                for (view, cx) in [(&kept_view, &mut kept), (&fresh_view, &mut fresh)] {
+                    match action {
+                        0 => point_at(cx, point(px(b), px(a / 3.))),
+                        1 => view.update(cx, |files, cx| {
+                            files.label = if a < 300. { "file" } else { "other" };
+                            cx.notify();
+                        }),
+                        2 => cx.simulate_click(point(px(b), px(a / 3.)), Modifiers::default()),
+                        3 => cx.update(|window, _| window.refresh()),
+                        4 => wheel(cx, a - 300. + 0.4),
+                        _ => wheel(cx, ((a - 320.) / 4.).round()),
+                    }
+                    cx.run_until_parked();
+                }
+                if action > 4 && built.borrow().len() - before < 8 {
+                    skipped += 1;
+                }
+                let (kept, fresh) = (shown(&mut kept), shown(&mut fresh));
+                let only = |a: &[String], b: &[String]| -> Vec<String> {
+                    a.iter().filter(|item| !b.contains(item)).cloned().collect()
+                };
+                assert!(
+                    kept.0 == fresh.0,
+                    "drawn, step {step}, action {action} {a} {b}\nonly kept: {:#?}\nonly fresh: {:#?}",
+                    only(&kept.0, &fresh.0),
+                    only(&fresh.0, &kept.0)
+                );
+                assert_eq!(kept.1, fresh.1, "hitboxes, step {step}, action {action}");
+            }
+            assert!(skipped > 40, "rows were hardly ever kept: {skipped}");
+            let clicks = |view: &Entity<Files>, cx: &VisualTestContext| {
+                view.read_with(cx, |files, _| files.clicked.clone())
+            };
+            assert_eq!(clicks(&kept_view, &kept), clicks(&fresh_view, &fresh));
+        }
+
+        #[gpui::test]
+        fn kept_rows_are_the_same_as_fresh_ones(cx: &mut TestAppContext) {
+            assert_same_as_fresh(cx, false);
+        }
+
+        #[gpui::test]
+        fn kept_rows_in_layers_are_the_same_as_fresh_ones(cx: &mut TestAppContext) {
+            assert_same_as_fresh(cx, true);
         }
     }
 }

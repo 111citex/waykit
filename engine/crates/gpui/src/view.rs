@@ -422,6 +422,11 @@ impl<V: View> Element for ViewElement<V> {
     type RequestLayoutState = ViewElementRequestLayoutState;
     type PrepaintState = Option<AnyElement>;
 
+    fn moves_with_row(&self) -> bool {
+        // A cached view keeps its own records of the frame, which wouldn't follow.
+        self.cached_style.is_none()
+    }
+
     fn id(&self) -> Option<ElementId> {
         self.entity_id.map(ElementId::View)
     }

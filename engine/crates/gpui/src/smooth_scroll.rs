@@ -1,9 +1,6 @@
 //! Wheel scrolling that glides, along the same curve as Chrome's.
 
-use crate::{
-    App, AppContext as _, EntityId, LiveScroll, Pixels, Point, ScrollLayerId, ScrollMotion, Window,
-    px,
-};
+use crate::{App, EntityId, LiveScroll, Pixels, Point, ScrollLayerId, ScrollMotion, Window, px};
 use parking_lot::Mutex;
 use std::{
     cell::{Cell, RefCell},
@@ -492,7 +489,7 @@ impl SmoothScroll {
         if !self.live.is_active() {
             self.running.set(false);
             // Hitboxes and what's under the pointer catch up with where it ended.
-            cx.notify(view);
+            window.notify_scrolled(view, cx);
             return;
         }
         if self.live.render_driven() {
@@ -505,7 +502,7 @@ impl SmoothScroll {
                 below
             };
             if self.live.distance_from_painted() > f32::from(ahead) / 4. {
-                cx.notify(view);
+                window.notify_scrolled(view, cx);
             }
             window.present_this_frame();
         } else {
@@ -513,7 +510,7 @@ impl SmoothScroll {
             let measured = self.last_step.replace(Some(now)).map(|last| now - last);
             let moved = px(self.motion.step(measured));
             self.target.move_by(moved, self.max.get());
-            cx.notify(view);
+            window.notify_scrolled(view, cx);
         }
         self.schedule(view, window);
     }

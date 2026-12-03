@@ -446,6 +446,59 @@ impl Scene {
         }
     }
 
+    /// Like [`Self::replay`], moved by `delta`. What was masked by `old` is now masked by `new`.
+    pub(crate) fn replay_moved(
+        &mut self,
+        range: Range<usize>,
+        prev_scene: &Scene,
+        delta: Point<ScaledPixels>,
+        old: &ContentMask<ScaledPixels>,
+        new: &ContentMask<ScaledPixels>,
+    ) {
+        let moved = |bounds: &Bounds<ScaledPixels>| Bounds::new(bounds.origin + delta, bounds.size);
+        for operation in &prev_scene.paint_operations[range] {
+            match operation {
+                PaintOperation::Primitive(primitive) => {
+                    let mut primitive = primitive.clone();
+                    primitive.move_by(delta);
+                    let mask = primitive.content_mask_mut();
+                    if mask.bounds == old.bounds {
+                        *mask = *new;
+                    } else {
+                        mask.bounds = moved(&mask.bounds).intersect(&new.bounds);
+                    }
+                    self.insert_primitive(primitive);
+                }
+                PaintOperation::StartLayer(bounds) => self.push_layer(moved(bounds)),
+                PaintOperation::EndLayer => self.pop_layer(),
+                // A row with these in it isn't kept.
+                PaintOperation::StartScrollLayer(_)
+                | PaintOperation::EndScrollLayer
+                | PaintOperation::StartScrollLink(..)
+                | PaintOperation::EndScrollLink => debug_assert!(false),
+            }
+        }
+    }
+
+    /// Whether what's in `range` can be moved as it is.
+    pub(crate) fn can_move(&self, range: Range<usize>) -> bool {
+        let unit = TransformationMatrix::unit();
+        self.paint_operations[range]
+            .iter()
+            .all(|operation| match operation {
+                PaintOperation::Primitive(primitive) => match primitive {
+                    Primitive::MonochromeSprite(sprite) => sprite.transformation == unit,
+                    Primitive::SubpixelSprite(sprite) => sprite.transformation == unit,
+                    Primitive::Surface(_)
+                    | Primitive::BackdropFilter(_)
+                    | Primitive::FilterBoundary(_) => false,
+                    _ => true,
+                },
+                PaintOperation::StartLayer(_) | PaintOperation::EndLayer => true,
+                _ => false,
+            })
+    }
+
     /// Everything inserted until [`Self::end_scroll_layer`] goes into a layer. They don't nest.
     pub(crate) fn begin_scroll_layer(&mut self, start: ScrollLayerStart) {
         debug_assert!(!self.active_scroll_layer);
@@ -768,6 +821,45 @@ pub enum Primitive {
 
 #[expect(missing_docs)]
 impl Primitive {
+    fn content_mask_mut(&mut self) -> &mut ContentMask<ScaledPixels> {
+        match self {
+            Primitive::Shadow(shadow) => &mut shadow.content_mask,
+            Primitive::Quad(quad) => &mut quad.content_mask,
+            Primitive::Path(path) => &mut path.content_mask,
+            Primitive::Underline(underline) => &mut underline.content_mask,
+            Primitive::MonochromeSprite(sprite) => &mut sprite.content_mask,
+            Primitive::SubpixelSprite(sprite) => &mut sprite.content_mask,
+            Primitive::PolychromeSprite(sprite) => &mut sprite.content_mask,
+            Primitive::Surface(surface) => &mut surface.content_mask,
+            Primitive::BackdropFilter(filter) => &mut filter.content_mask,
+            Primitive::FilterBoundary(boundary) => &mut boundary.content_mask,
+        }
+    }
+
+    fn move_by(&mut self, delta: Point<ScaledPixels>) {
+        let bounds = match self {
+            Primitive::Shadow(shadow) => {
+                shadow.element_bounds.origin = shadow.element_bounds.origin + delta;
+                &mut shadow.bounds
+            }
+            Primitive::Quad(quad) => &mut quad.bounds,
+            Primitive::Path(path) => {
+                for vertex in &mut path.vertices {
+                    vertex.xy_position = vertex.xy_position + delta;
+                }
+                &mut path.bounds
+            }
+            Primitive::Underline(underline) => &mut underline.bounds,
+            Primitive::MonochromeSprite(sprite) => &mut sprite.bounds,
+            Primitive::SubpixelSprite(sprite) => &mut sprite.bounds,
+            Primitive::PolychromeSprite(sprite) => &mut sprite.bounds,
+            Primitive::Surface(surface) => &mut surface.bounds,
+            Primitive::BackdropFilter(filter) => &mut filter.bounds,
+            Primitive::FilterBoundary(boundary) => &mut boundary.bounds,
+        };
+        bounds.origin = bounds.origin + delta;
+    }
+
     pub fn bounds(&self) -> &Bounds<ScaledPixels> {
         match self {
             Primitive::Shadow(shadow) => &shadow.bounds,

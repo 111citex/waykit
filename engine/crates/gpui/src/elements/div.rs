@@ -2736,6 +2736,13 @@ impl Element for Div {
     type RequestLayoutState = DivFrameState;
     type PrepaintState = Option<Hitbox>;
 
+    fn moves_with_row(&self) -> bool {
+        self.interactivity.moves_with_row()
+            && self.prepaint_listener.is_none()
+            && self.image_cache.is_none()
+            && self.prepaint_order_fn.is_none()
+    }
+
     fn id(&self) -> Option<ElementId> {
         self.interactivity.element_id.clone()
     }
@@ -3465,6 +3472,23 @@ impl Interactivity {
             || self.drag_over_style.is_some()
             || self.tooltip_builder.is_some()
             || window.is_inspector_picking(cx)
+    }
+
+    /// Whether nothing here remembers where it is. See [`Element::moves_with_row`].
+    pub(crate) fn moves_with_row(&self) -> bool {
+        self.drag_listener.is_none()
+            && self.tooltip_builder.is_none()
+            && self.scroll_offset.is_none()
+            && self.tracked_scroll_handle.is_none()
+            && self.scroll_anchor.is_none()
+            && self.style_transitions.is_none()
+            && self.hover_region_listeners.is_empty()
+            && self.pinch_listeners.is_empty()
+            && self.prepaint_listeners.is_empty()
+            && self.scroll_wheel_listeners.is_empty()
+            && self.cursor_style_resolver.is_none()
+            && self.window_control.is_none()
+            && self.a11y_synthetic_children.is_none()
     }
 
     /// The layer to scroll in, if this glides up and down only.
@@ -4457,7 +4481,7 @@ impl Interactivity {
                             let old = offset.y;
                             offset.y = (old - delta).clamp(-max, px(0.));
                             if offset.y != old {
-                                cx.notify(current_view);
+                                window.notify_scrolled(current_view, cx);
                             }
                             offset.y != old
                         }
@@ -4524,7 +4548,7 @@ impl Interactivity {
                     scroll_offset.y += delta_y;
                     scroll_offset.x += delta_x;
                     if *scroll_offset != old_scroll_offset {
-                        cx.notify(current_view);
+                        window.notify_scrolled(current_view, cx);
                     }
                 }
             });
@@ -5281,6 +5305,10 @@ where
 {
     type RequestLayoutState = E::RequestLayoutState;
     type PrepaintState = E::PrepaintState;
+
+    fn moves_with_row(&self) -> bool {
+        self.element.moves_with_row()
+    }
 
     fn id(&self) -> Option<ElementId> {
         self.element.id()

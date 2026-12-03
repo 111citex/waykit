@@ -1,0 +1,108 @@
+# waykit
+
+A native UI toolkit for Wayland, written in Rust.
+
+waykit is for building desktop applications that stay responsive under load, look refined by
+default, and fit in with the rest of the desktop. It is built on
+[gpui-ce](https://github.com/gpui-ce/gpui-ce).
+
+> [!WARNING]
+> waykit is in early development. The rendering work described below is functional, but the
+> component library has not been started and nothing has been released.
+
+## Contents
+
+- [Goals](#goals)
+- [Status](#status)
+- [Example](#example)
+- [Performance](#performance)
+- [Roadmap](#roadmap)
+- [Platform support](#platform-support)
+- [Design](#design)
+- [License](#license)
+
+## Goals
+
+- **Responsive.** Render at the display's native refresh rate, including while resizing and
+  scrolling.
+- **Refined.** Continuous corners, backdrop blur, and components designed to Apple's Human
+  Interface Guidelines.
+- **Customizable.** Every behavior can be configured or disabled.
+- **Integrated.** Adopt the user's GTK or Qt color scheme, without adopting their widgets.
+- **International.** Treat right-to-left and mixed-direction text as a primary use case.
+
+## Status
+
+| Area | Feature | State |
+|---|---|---|
+| Rendering | Layout retained between frames | Working |
+| | Dedicated render thread | Working |
+| Scrolling | Smooth scrolling that continues while the application is busy | Working |
+| | Page Up and Page Down | Working |
+| | Scroll bar synchronized with its content | Working |
+| | Lists with rows of varying height | Working |
+| Text | Selection across elements, including mixed-direction text | Working |
+| Data transfer | Clipboard: text, images, and files | Working |
+| | Drag and drop: files in and out | Working |
+| Components | Buttons, menus, tables, date pickers | Planned |
+| Theming | Meteorite Gray, Black, and White | Planned |
+| Media | Video playback | Planned |
+
+## Example
+
+The engine is part of waykit, so one dependency provides both:
+
+```rust
+use waykit::{div, prelude::*};       // the engine
+use waykit::components::Button;      // waykit's own components (planned)
+
+div()
+    .id("messages")
+    .overflow_y_scroll()
+    .smooth_scroll()
+    .text_selectable(true)
+    .children(messages)
+```
+
+## Performance
+
+Median time to build a frame when nothing has changed, compared with unmodified gpui-ce:
+
+| Scenario | gpui-ce | waykit | Difference |
+|---|---|---|---|
+| 60 rows | 2.19 ms | 1.11 ms | −49% |
+| 500 rows | 27.0 ms | 15.9 ms | −41% |
+
+Figures are the mean of two runs of a synthetic benchmark on a single machine, and cover
+building the frame rather than GPU time. Frames in which the layout width changes take about as
+long as they do in gpui-ce.
+
+## Roadmap
+
+1. Reuse list rows that have not changed
+2. Themes and GTK/Qt color scheme integration
+3. Component library
+4. Video playback, using [alhazen](https://github.com/alhazen-rs/alhazen-core)
+5. A single example application demonstrating every feature
+
+Two applications are planned on top of waykit: **Wayplorer**, a file explorer and file picker,
+and **Wayemail**, a Gmail client.
+
+## Platform support
+
+waykit targets Linux on Wayland. It has been tested on Hyprland; other compositors have not been
+tested. X11 is not supported.
+
+## Design
+
+waykit was fully designed by me, Mohamed A. Every goal and every optimization was set by me, not
+by AI. It builds on [gpui-ce](https://github.com/gpui-ce/gpui-ce), and its authors deserve the
+credit for that foundation.
+
+## License
+
+waykit will be released under the GNU Lesser General Public License, version 3 or later, with an
+attribution notice requiring that credit to **Mohamed A.** and a link to
+[this repository](https://github.com/111citex/waykit) be preserved.
+
+The engine is a modified version of gpui-ce, and remains under the Apache License, version 2.0.

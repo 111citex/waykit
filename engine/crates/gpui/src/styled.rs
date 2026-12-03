@@ -419,6 +419,33 @@ pub trait Styled: Sized {
         self
     }
 
+    /// Sets whether text in this element can be selected with the pointer. `None` goes by the
+    /// parent. A paragraph goes by the element it's the text of, as a whole.
+    fn text_selectable(mut self, selectable: impl Into<Option<bool>>) -> Self {
+        self.text_style().text_selectable = selectable.into();
+        self
+    }
+
+    /// Sets whether selected text in this element can be copied with the keyboard. `None` goes
+    /// by the parent.
+    fn selection_copyable(mut self, copyable: impl Into<Option<bool>>) -> Self {
+        self.text_style().selection_copyable = copyable.into();
+        self
+    }
+
+    /// Sets which letters a selection takes in text of mixed directions. `None` goes by the parent.
+    fn selection_style(mut self, style: impl Into<Option<crate::SelectionStyle>>) -> Self {
+        self.text_style().selection_style = style.into();
+        self
+    }
+
+    /// Sets whether selecting text in this element has a middle click paste it, where the
+    /// platform does that. `None` goes by the parent.
+    fn selection_middle_click(mut self, pastes: impl Into<Option<bool>>) -> Self {
+        self.text_style().selection_middle_click = pastes.into();
+        self
+    }
+
     /// Aligns text to the start edge of each line, which is the left edge in left-to-right text.
     fn text_start(self) -> Self {
         self.text_align(TextAlign::Start)

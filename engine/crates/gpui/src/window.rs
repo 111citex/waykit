@@ -1,4 +1,5 @@
 use crate::scene::ScrollLayerStart;
+use crate::text_selection::{SelectableText, TextSelection};
 use crate::{
     Action, AnyDrag, AnyElement, AnyImageCache, AnyTooltip, AnyView, App, AppContext, Arena, Asset,
     AsyncWindowContext, AtlasTile, AvailableSpace, BackdropFilter, Background, BorderStyle, Bounds,
@@ -1177,6 +1178,8 @@ pub(crate) struct Frame {
     #[cfg(any(feature = "inspector", debug_assertions))]
     pub(crate) inspector_hitboxes: FxHashMap<HitboxId, crate::InspectorElementId>,
     pub(crate) tab_stops: TabStopMap,
+    pub(crate) selectable_texts: Vec<SelectableText>,
+    pub(crate) selectable_counts: FxHashMap<u64, u32>,
 }
 
 #[derive(Clone, Default)]
@@ -1198,6 +1201,7 @@ pub(crate) struct PaintIndex {
     cursor_styles_index: usize,
     accessed_element_states_index: usize,
     tab_handle_index: usize,
+    selectable_texts_index: usize,
     line_layout_index: LineLayoutIndex,
 }
 
@@ -1228,6 +1232,8 @@ impl Frame {
             #[cfg(any(feature = "inspector", debug_assertions))]
             inspector_hitboxes: FxHashMap::default(),
             tab_stops: TabStopMap::default(),
+            selectable_texts: Vec::new(),
+            selectable_counts: FxHashMap::default(),
         }
     }
 
@@ -1241,6 +1247,8 @@ impl Frame {
         self.input_handlers.clear();
         self.tooltip_requests.clear();
         self.cursor_styles.clear();
+        self.selectable_texts.clear();
+        self.selectable_counts.clear();
         self.hitboxes.clear();
         self.window_control_hitboxes.clear();
         self.deferred_draws.clear();
@@ -1338,6 +1346,8 @@ pub struct Window {
     pub(crate) layout_engine: Option<TaffyLayoutEngine>,
     /// What's seen of the scroll layer being prepainted or painted.
     scroll_layer_clip: Option<Bounds<Pixels>>,
+    pub(crate) text_selection: TextSelection,
+    pub(crate) text_selection_color: Option<Hsla>,
     live_scrolls: FxHashMap<ScrollLayerId, LiveScrollEntry>,
     /// Pages to scroll, while Page Up or Page Down goes out as a wheel event.
     pub(crate) page_scroll: Option<PageScroll>,
@@ -2103,6 +2113,8 @@ impl Window {
             viewport_size: content_size,
             layout_engine: Some(TaffyLayoutEngine::new()),
             scroll_layer_clip: None,
+            text_selection: TextSelection::default(),
+            text_selection_color: None,
             live_scrolls: FxHashMap::default(),
             page_scroll: None,
             layout_path: Vec::new(),
@@ -3363,6 +3375,8 @@ impl Window {
         mem::swap(&mut self.rendered_frame, &mut self.next_frame);
         self.next_frame.clear();
         self.update_live_scrolls();
+        self.text_selection
+            .see(&self.rendered_frame.selectable_texts);
         let current_focus_path = self.rendered_frame.focus_path();
         let current_window_active = self.rendered_frame.window_active;
         let mut focus_before_listeners = self.focus;
@@ -3910,6 +3924,7 @@ impl Window {
             cursor_styles_index: self.next_frame.cursor_styles.len(),
             accessed_element_states_index: self.next_frame.accessed_element_states.len(),
             tab_handle_index: self.next_frame.tab_stops.paint_index(),
+            selectable_texts_index: self.next_frame.selectable_texts.len(),
             line_layout_index: self.text_system.layout_index(),
         }
     }
@@ -3918,6 +3933,12 @@ impl Window {
         Rc::make_mut(&mut self.next_frame.pointer_observers).extend(
             self.rendered_frame.pointer_observers
                 [range.start.pointer_observers_index..range.end.pointer_observers_index]
+                .iter()
+                .cloned(),
+        );
+        self.next_frame.selectable_texts.extend(
+            self.rendered_frame.selectable_texts
+                [range.start.selectable_texts_index..range.end.selectable_texts_index]
                 .iter()
                 .cloned(),
         );
@@ -6576,7 +6597,7 @@ impl Window {
         }
 
         // Bubble phase, where most normal handlers do their work.
-        if cx.propagate_event {
+        if cx.propagate_event && !self.text_selection_takes_release(event) {
             for listener in mouse_listeners.iter_mut().rev() {
                 let listener = listener.as_mut().unwrap();
                 listener(event, DispatchPhase::Bubble, self, cx);
@@ -6587,6 +6608,8 @@ impl Window {
         }
 
         self.rendered_frame.mouse_listeners = mouse_listeners;
+
+        self.handle_text_selection(event, cx);
 
         if cx.has_active_drag() {
             if event.is::<MouseMoveEvent>() {
@@ -6806,7 +6829,11 @@ impl Window {
             && cx.propagate_event
             && !self.default_prevented
         {
-            self.scroll_by_page(event, cx);
+            let copies = event.keystroke.key == "c"
+                && event.keystroke.modifiers == Modifiers::secondary_key();
+            if !copies || !self.copy_text_selection(cx) {
+                self.scroll_by_page(event, cx);
+            }
         }
     }
 
@@ -10045,7 +10072,7 @@ struct LayoutPathEntry {
     requests: u32,
 }
 
-fn layout_hash(value: &impl std::hash::Hash) -> u64 {
+pub(crate) fn layout_hash(value: &impl std::hash::Hash) -> u64 {
     use std::hash::Hasher as _;
     let mut hasher = collections::FxHasher::default();
     value.hash(&mut hasher);

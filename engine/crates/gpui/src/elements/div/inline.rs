@@ -3,10 +3,10 @@ use crate::elements::text::{
     TruncationCandidate, text_layout_fits, truncate_with_measured_candidates,
 };
 use crate::{
-    App, AvailableSpace, Bounds, Display, InlineBidiScope, InlineBoxRequest, InlineLayout,
-    InlineLayoutRequest, InlineTextMetrics, InlineTextStyle, LayoutId, Pixels, Point, Position,
-    SharedString, Size, Style, TextLayout, TextLayoutTruncation, TextRun, TextStyle, UnicodeBidi,
-    Window, WindowTextSystem, place_inline_layout, size,
+    App, AvailableSpace, Bounds, Display, Hitbox, HitboxBehavior, InlineBidiScope,
+    InlineBoxRequest, InlineLayout, InlineLayoutRequest, InlineTextMetrics, InlineTextStyle,
+    LayoutId, Pixels, Point, Position, SharedString, Size, Style, TextLayout, TextLayoutTruncation,
+    TextRun, TextStyle, UnicodeBidi, Window, WindowTextSystem, place_inline_layout, size,
 };
 
 use collections::FxHashMap;
@@ -181,6 +181,7 @@ struct InlineParagraph {
     document: Rc<InlineDocument>,
     measurement: Rc<RefCell<Option<InlineParagraphMeasurement>>>,
     paint_origin: Point<Pixels>,
+    selection_hitbox: Option<Hitbox>,
 }
 
 impl InlineParagraph {
@@ -411,6 +412,7 @@ impl InlineParagraphCollector<'_> {
             document,
             measurement,
             paint_origin: Point::default(),
+            selection_hitbox: None,
         });
     }
 }
@@ -575,7 +577,12 @@ impl InlineDivFrameState {
 
     pub(super) fn record_paragraph_origins(&mut self, window: &mut Window) {
         for paragraph in &mut self.paragraphs {
-            paragraph.paint_origin = window.layout_bounds(paragraph.layout_id).origin;
+            let bounds = window.layout_bounds(paragraph.layout_id);
+            paragraph.paint_origin = bounds.origin;
+            paragraph.selection_hitbox = window
+                .text_style()
+                .text_selectable
+                .then(|| window.insert_hitbox(bounds, HitboxBehavior::Normal));
         }
     }
 
@@ -589,6 +596,21 @@ impl InlineDivFrameState {
             layout
                 .paint_background(paragraph.paint_origin, window, cx)
                 .log_err();
+
+            if let Some(hitbox) = &paragraph.selection_hitbox {
+                let placement =
+                    place_inline_layout(paragraph.paint_origin, layout.alignment_offset, window);
+                let origin = paragraph.paint_origin + placement.delta;
+                let line_height = layout.size.height / layout.lines.len().max(1) as f32;
+                window.paint_selectable_text(
+                    hitbox,
+                    measurement.document.text.clone().into(),
+                    layout.layout.clone(),
+                    origin,
+                    line_height,
+                    true,
+                );
+            }
 
             layout.paint(paragraph.paint_origin, window, cx).log_err();
         }

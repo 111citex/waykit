@@ -741,6 +741,28 @@ pub struct TextStyle {
 
     /// Case transformation applied at layout time.
     pub text_transform: Option<TextTransform>,
+
+    /// Whether the text can be selected with the pointer.
+    pub text_selectable: bool,
+
+    /// Whether selected text can be copied with the keyboard.
+    pub selection_copyable: bool,
+
+    /// Whether selecting the text has a middle click paste it, where the platform does that.
+    pub selection_middle_click: bool,
+
+    /// Which letters a selection takes in text of mixed directions.
+    pub selection_style: SelectionStyle,
+}
+
+/// Which letters a selection takes in text of mixed directions, such as Arabic and English.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub enum SelectionStyle {
+    /// The letters between its ends as they're read, which can be apart on screen.
+    #[default]
+    Reading,
+    /// The letters between its ends as they're seen, following the pointer.
+    Visual,
 }
 
 impl Default for TextStyle {
@@ -765,6 +787,10 @@ impl Default for TextStyle {
             line_clamp: None,
             letter_spacing: None,
             text_transform: None,
+            text_selectable: false,
+            selection_copyable: true,
+            selection_middle_click: true,
+            selection_style: SelectionStyle::default(),
         }
     }
 }

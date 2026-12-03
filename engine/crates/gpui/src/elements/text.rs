@@ -712,6 +712,7 @@ struct TextLayoutInner {
     options: TextLayoutOptions,
     size: Size<Pixels>,
     bounds: Option<Bounds<Pixels>>,
+    selection_hitbox: Option<Hitbox>,
 }
 
 fn apply_text_transform_preserving_byte_len(
@@ -1105,6 +1106,7 @@ impl TextLayout {
                         options,
                         size,
                         bounds: None,
+                        selection_hitbox: None,
                     });
 
                 size
@@ -1133,6 +1135,10 @@ impl TextLayout {
             .with_context(|| format!("measurement has not been performed on {text}"))
             .unwrap();
         element_state.bounds = Some(bounds);
+        element_state.selection_hitbox = window
+            .text_style()
+            .text_selectable
+            .then(|| window.insert_hitbox(bounds, HitboxBehavior::Normal));
     }
 
     fn paint(&self, text: &str, window: &mut Window, cx: &mut App) {
@@ -1162,6 +1168,16 @@ impl TextLayout {
                     cx,
                 )
                 .log_err();
+            if let Some(hitbox) = &element_state.selection_hitbox {
+                window.paint_selectable_text(
+                    hitbox,
+                    document.text.clone(),
+                    document.layout.layout.clone(),
+                    bounds.origin,
+                    line_height,
+                    false,
+                );
+            }
             document
                 .paint(
                     bounds.origin,

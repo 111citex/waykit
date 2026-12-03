@@ -64,6 +64,7 @@ mod tab_stop;
 mod taffy;
 #[cfg(any(test, feature = "test-support"))]
 pub mod test;
+mod text_selection;
 mod text_system;
 mod transition;
 mod util;

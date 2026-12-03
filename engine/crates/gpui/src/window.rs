@@ -9783,7 +9783,11 @@ mod layout_keeping_tests {
         prelude::*, px,
     };
 
-    use std::{cell::RefCell, rc::Rc};
+    use rand::{Rng as _, SeedableRng as _, rngs::StdRng};
+    use std::{
+        cell::{Cell, RefCell},
+        rc::Rc,
+    };
 
     struct Rows {
         rows: Vec<(usize, String)>,
@@ -9953,5 +9957,196 @@ mod layout_keeping_tests {
                 |rows| rows.direction = LayoutDirection::LeftToRight,
             ],
         );
+    }
+
+    /// A leaf that wraps like text, and remembers the last size it was measured at.
+    struct Leaf {
+        content: f32,
+        measured: Rc<RefCell<Vec<Rc<Cell<crate::Size<Pixels>>>>>>,
+    }
+
+    impl IntoElement for Leaf {
+        type Element = Self;
+
+        fn into_element(self) -> Self {
+            self
+        }
+    }
+
+    impl crate::Element for Leaf {
+        type RequestLayoutState = ();
+        type PrepaintState = ();
+
+        fn id(&self) -> Option<crate::ElementId> {
+            None
+        }
+
+        fn source_location(&self) -> Option<&'static std::panic::Location<'static>> {
+            None
+        }
+
+        fn request_layout(
+            &mut self,
+            _: Option<&crate::GlobalElementId>,
+            _: Option<&crate::InspectorElementId>,
+            window: &mut Window,
+            _: &mut crate::App,
+        ) -> (crate::LayoutId, ()) {
+            let last = Rc::new(Cell::new(crate::Size::default()));
+            self.measured.borrow_mut().push(last.clone());
+            let content = self.content;
+            let id =
+                window.request_measured_layout(Default::default(), move |known, space, _, _| {
+                    let width = known.width.unwrap_or(match space.width {
+                        crate::AvailableSpace::Definite(width) => width.min(px(content)),
+                        crate::AvailableSpace::MinContent => px(content.min(20.)),
+                        crate::AvailableSpace::MaxContent => px(content),
+                    });
+                    let lines = (content / f32::from(width).max(1.)).ceil();
+                    // Lines as laid out, whatever height the node is then given.
+                    last.set(crate::size(width, px(lines * 10.)));
+                    crate::size(width, known.height.unwrap_or(px(lines * 10.)))
+                });
+            (id, ())
+        }
+
+        fn prepaint(
+            &mut self,
+            _: Option<&crate::GlobalElementId>,
+            _: Option<&crate::InspectorElementId>,
+            _: Bounds<Pixels>,
+            _: &mut (),
+            _: &mut Window,
+            _: &mut crate::App,
+        ) {
+        }
+
+        fn paint(
+            &mut self,
+            _: Option<&crate::GlobalElementId>,
+            _: Option<&crate::InspectorElementId>,
+            _: Bounds<Pixels>,
+            _: &mut (),
+            _: &mut (),
+            _: &mut Window,
+            _: &mut crate::App,
+        ) {
+        }
+    }
+
+    #[derive(Clone)]
+    struct Node {
+        row: bool,
+        width: Option<f32>,
+        grow: bool,
+        content: f32,
+        children: Vec<Node>,
+    }
+
+    impl Node {
+        fn random(rng: &mut StdRng, depth: usize) -> Self {
+            let children = if depth == 0 {
+                0
+            } else {
+                rng.random_range(0..4)
+            };
+            Node {
+                row: rng.random(),
+                width: rng
+                    .random_bool(0.3)
+                    .then(|| rng.random_range(10..300) as f32),
+                grow: rng.random(),
+                content: rng.random_range(10..400) as f32,
+                children: (0..children)
+                    .map(|_| Node::random(rng, depth - 1))
+                    .collect(),
+            }
+        }
+
+        fn change(&mut self, rng: &mut StdRng) {
+            if !self.children.is_empty() && rng.random_bool(0.7) {
+                let ix = rng.random_range(0..self.children.len());
+                return self.children[ix].change(rng);
+            }
+            match rng.random_range(0..4) {
+                0 => self.row = !self.row,
+                1 => {
+                    self.width = rng
+                        .random_bool(0.5)
+                        .then(|| rng.random_range(10..300) as f32)
+                }
+                2 => self.grow = !self.grow,
+                _ => self.content = rng.random_range(10..400) as f32,
+            }
+        }
+
+        fn element(
+            &self,
+            measured: &Rc<RefCell<Vec<Rc<Cell<crate::Size<Pixels>>>>>>,
+        ) -> crate::Div {
+            div()
+                .flex()
+                .when(!self.row, |this| this.flex_col())
+                .when_some(self.width, |this, width| this.w(px(width)))
+                .when(self.grow, |this| this.flex_1())
+                .children(self.children.iter().map(|child| child.element(measured)))
+                .when(self.children.is_empty(), |this| {
+                    this.child(Leaf {
+                        content: self.content,
+                        measured: measured.clone(),
+                    })
+                })
+        }
+    }
+
+    struct Tree {
+        root: Node,
+        measured: Rc<RefCell<Vec<Rc<Cell<crate::Size<Pixels>>>>>>,
+    }
+
+    impl Render for Tree {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            self.measured.borrow_mut().clear();
+            self.root.element(&self.measured)
+        }
+    }
+
+    #[gpui::test]
+    fn random_changes_leave_leaves_measured_as_fresh(cx: &mut TestAppContext) {
+        for seed in 0..40 {
+            let mut rng = StdRng::seed_from_u64(seed);
+            let mut root = Node::random(&mut rng, 4);
+            let windows = [false, true].map(|fresh| {
+                let root = root.clone();
+                let window = cx.add_window(|window, _| {
+                    window.layout_engine.as_mut().unwrap().set_fresh(fresh);
+                    Tree {
+                        root,
+                        measured: Rc::default(),
+                    }
+                });
+                cx.run_until_parked();
+                window
+            });
+            for step in 0..25 {
+                root.change(&mut rng);
+                let [kept, fresh] = windows.map(|window| {
+                    window
+                        .update(cx, |tree, _, cx| {
+                            tree.root = root.clone();
+                            cx.notify();
+                        })
+                        .unwrap();
+                    cx.run_until_parked();
+                    window
+                        .update(cx, |tree, _, _| {
+                            let measured = tree.measured.borrow();
+                            measured.iter().map(|last| last.get()).collect::<Vec<_>>()
+                        })
+                        .unwrap()
+                });
+                assert_eq!(kept, fresh, "seed {seed}, step {step}");
+            }
+        }
     }
 }

@@ -94,6 +94,14 @@ fn duration_for(distance: f64) -> f64 {
     SLOWEST + (QUICKEST - SLOWEST) * along
 }
 
+/// The steepest a glide starts by itself, against one that takes its time all the way.
+const QUICKEST_START: f64 = 1.5;
+
+/// The least slope to start a long way with. Two notches still start as they always did.
+fn eagerness(distance: f64) -> f64 {
+    QUICKEST_START * ((distance.abs() - 240.) / 360.).clamp(0., 1.)
+}
+
 /// One axis of a glide. Positions are in logical pixels.
 #[derive(Clone, Copy, Debug)]
 pub struct ScrollGlide {
@@ -147,15 +155,52 @@ impl ScrollGlide {
         self.progress(now) >= 1.
     }
 
-    /// Glides on to a new target, keeping its speed.
+    /// Glides on to a new target, keeping its speed unless it has to turn around.
+    ///
+    /// Unlike Chrome, it turns at once, and starts quicker the further it has to go: a fast spin
+    /// shouldn't have to pull the page along.
     pub fn retarget(&mut self, target: f64, now: Duration) {
+        self.retarget_with_start(target, now, 0.);
+    }
+
+    /// Gets to the same target sooner, for notches that ask for more than there is.
+    fn hurry(&mut self, now: Duration) {
+        /// Quick enough to feel done, without jumping.
+        const SHORTEST: f64 = 0.04;
+        if self.is_done(now) {
+            return;
+        }
+        let position = self.position(now);
+        let distance = self.target - position;
+        if distance.abs() < EPSILON {
+            return;
+        }
+        let left = self.duration * (1. - self.progress(now));
+        let duration = (left * 0.5).max(SHORTEST).min(left);
+        let velocity = self.velocity(now);
+        *self = Self {
+            start: position,
+            target: self.target,
+            began: now,
+            duration,
+            curve: Bezier::with_initial_slope((velocity * duration / distance).max(QUICKEST_START)),
+        };
+    }
+
+    /// Like [`Self::retarget`], starting with at least slope `start`.
+    fn retarget_with_start(&mut self, target: f64, now: Duration, start: f64) {
         if (self.target - target).abs() < EPSILON {
             self.target = target;
             return;
         }
         let position = self.position(now);
         let distance = target - position;
-        let velocity = self.velocity(now);
+        let mut velocity = self.velocity(now);
+        // Pushing off quickly when it turns, or it would feel stuck.
+        let turns = velocity * distance < 0.;
+        if turns {
+            velocity = 0.;
+        }
         if self.is_done(now) {
             *self = Self::new(position, target, now);
             return;
@@ -172,7 +217,11 @@ impl ScrollGlide {
             duration = 0.;
         }
         let slope = if duration > 0. {
-            velocity * duration / distance
+            (velocity * duration / distance).max(if turns {
+                QUICKEST_START
+            } else {
+                eagerness(distance).max(start)
+            })
         } else {
             0.
         };
@@ -197,20 +246,52 @@ struct WheelState {
     /// Only runs while there are steps, so a wait in between doesn't skip any movement.
     time: Duration,
     position: f64,
+    /// The last notch's direction.
+    direction: f64,
+    /// The first notch the other way came in, at this time, and may be the start of a spin.
+    turned_at: Option<Instant>,
 }
+
+/// Notches closer together than this are a spin.
+const SPIN: Duration = Duration::from_millis(120);
 
 impl WheelMotion {
     /// Adds `delta`, with `before` and `after` left to scroll. `false` if that's nothing.
     fn add(&self, delta: f64, before: f64, after: f64) -> bool {
+        self.add_at(delta, before, after, Instant::now())
+    }
+
+    fn add_at(&self, delta: f64, before: f64, after: f64, at: Instant) -> bool {
         let mut state = self.0.lock();
+        // A spin the other way, even from a stop, starts fast instead of easing in. One notch
+        // alone keeps its usual start, so this takes a second one right behind it.
+        let direction = delta.signum();
+        let turned = state.direction != 0. && state.direction != direction;
+        state.direction = direction;
+        let spins = state
+            .turned_at
+            .is_some_and(|turned_at| at.saturating_duration_since(turned_at) < SPIN);
+        state.turned_at = if turned { Some(at) } else { None };
+        let start = if spins && !turned { QUICKEST_START } else { 0. };
         let (now, position) = (state.time, state.position);
-        let from = state.glide.as_ref().map_or(position, ScrollGlide::target);
+        // Turning back counts from here: what was left of the other way is called off.
+        let from = match &state.glide {
+            Some(glide) if (glide.target() - position) * delta >= 0. => glide.target(),
+            _ => position,
+        };
         let target = (from + delta).clamp(position - before.max(0.), position + after.max(0.));
         if (target - from).abs() < EPSILON {
-            return false;
+            // It's on its way to the end already, and can only get there sooner.
+            return match &mut state.glide {
+                Some(glide) if (glide.target() - position).abs() >= EPSILON => {
+                    glide.hurry(now);
+                    true
+                }
+                _ => false,
+            };
         }
         match &mut state.glide {
-            Some(glide) => glide.retarget(target, now),
+            Some(glide) => glide.retarget_with_start(target, now, start),
             None => state.glide = Some(ScrollGlide::new(position, target, now)),
         }
         true
@@ -489,6 +570,116 @@ mod tests {
     }
 
     #[test]
+    fn a_fast_spin_back_turns_at_once_and_loses_no_notch() {
+        let motion = WheelMotion::default();
+        motion.add(120., 5000., 5000.);
+        motion.step(None);
+        let mut moved = 0.;
+        for _ in 0..10 {
+            motion.step(Some(ms(6)));
+        }
+        for notch in 0..15 {
+            motion.add(-120., 5000., 5000.);
+            for _ in 0..7 {
+                let step = motion.step(Some(ms(6)));
+                assert!(step <= 0.001, "went on the wrong way in notch {notch}");
+                moved += step;
+            }
+            if notch == 2 {
+                assert!(moved < -100., "only {moved} after three notches");
+            }
+        }
+        for _ in 0..60 {
+            moved += motion.step(Some(ms(6)));
+        }
+        assert!((moved + 1800.).abs() < 0.1, "{moved}");
+    }
+
+    #[test]
+    fn the_first_notch_back_is_felt_at_once() {
+        for at in [3, 8, 15, 25] {
+            let motion = WheelMotion::default();
+            motion.add(120., 5000., 5000.);
+            motion.step(None);
+            for _ in 0..at {
+                motion.step(Some(ms(6)));
+            }
+            motion.add(-120., 5000., 5000.);
+            let moved: f32 = (0..5).map(|_| motion.step(Some(ms(6)))).sum();
+            assert!(moved < -18., "only {moved} in 30 ms, turned at frame {at}");
+        }
+    }
+
+    /// How far a spin of four notches 25 ms apart gets in 80 ms, after a notch of `first` that
+    /// came to rest.
+    fn spin_up_after(first: f64) -> f32 {
+        let motion = WheelMotion::default();
+        let start = Instant::now();
+        motion.add_at(first, 5000., 5000., start);
+        motion.step(None);
+        for _ in 0..60 {
+            motion.step(Some(ms(6)));
+        }
+        assert!(!motion.is_active());
+        let mut moved = 0.;
+        for frame in 0..16 {
+            if frame % 5 == 0 {
+                let at = start + ms(1000 + frame * 5);
+                motion.add_at(-120., 5000., 5000., at);
+            }
+            moved += motion.step(Some(ms(5)));
+        }
+        -moved
+    }
+
+    #[test]
+    fn a_spin_the_other_way_from_a_stop_starts_faster() {
+        let (same_way, other_way) = (spin_up_after(-120.), spin_up_after(120.));
+        assert!(other_way > same_way * 1.4, "{other_way} after {same_way}");
+    }
+
+    /// Frames of 5 ms that it takes to go the one notch that's left, for `notches` 25 ms apart.
+    fn frames_to_the_end(notches: usize) -> usize {
+        let motion = WheelMotion::default();
+        let mut moved = 0f32;
+        for frame in 0..100 {
+            if frame % 5 == 0 && frame / 5 < notches {
+                motion.add(-120., f64::from(120. + moved), 5000.);
+            }
+            moved += motion.step(Some(ms(5)));
+            assert!(moved > -120.01, "went past the end");
+            if moved < -119.9 {
+                return frame;
+            }
+        }
+        panic!("never got there: {moved}");
+    }
+
+    #[test]
+    fn notches_past_the_end_get_there_sooner() {
+        let (one, three) = (frames_to_the_end(1), frames_to_the_end(3));
+        assert!(three * 10 < one * 7, "{three} of {one} frames");
+    }
+
+    #[test]
+    fn single_notches_either_way_keep_their_usual_start() {
+        let first_steps = |first: f64| -> Vec<f32> {
+            let motion = WheelMotion::default();
+            let start = Instant::now();
+            motion.add_at(first, 5000., 5000., start);
+            motion.step(None);
+            for _ in 0..60 {
+                motion.step(Some(ms(6)));
+            }
+            motion.add_at(-120., 5000., 5000., start + ms(1000));
+            (0..10).map(|_| motion.step(Some(ms(6)))).collect()
+        };
+        for (same, other) in first_steps(-120.).iter().zip(first_steps(120.)) {
+            assert!((same - other).abs() < 0.01, "{same} {other}");
+        }
+    }
+
+    #[test]
     fn turning_back_and_retargeting_after_the_end_arrive() {
         let mut glide = ScrollGlide::new(0., 300., ms(0));
         glide.retarget(-100., ms(50));
@@ -520,16 +711,20 @@ mod tests {
         assert!(!motion.is_active());
         // 120 above and 30 below are left.
         assert!(motion.add(500., 120., 30.));
-        assert!(!motion.add(500., 120., 30.));
-        // Turning back starts right away.
+        // More of it only gets there sooner.
+        assert!(motion.add(500., 120., 30.));
+        // Turning back starts right away, from where it is.
         assert!(motion.add(-10., 120., 30.));
         let mut more = 0.;
         for _ in 0..100 {
             more += motion.step(Some(ms(5)));
         }
-        assert!((more - 20.).abs() < 0.01, "{more}");
+        assert!((more + 10.).abs() < 0.01, "{more}");
         assert!(motion.add(-1000., 140., 10.));
-        assert!(!motion.add(-1., 140., 10.));
+        for _ in 0..100 {
+            motion.step(Some(ms(5)));
+        }
+        assert!(!motion.add(-1., 0., 150.));
     }
 
     #[test]
@@ -905,6 +1100,47 @@ mod tests {
         wheel(cx, 3.);
         glide(cx);
         assert!(list_top(&state).abs() < 0.1, "{}", list_top(&state));
+    }
+
+    #[gpui::test]
+    fn a_scroll_bar_drags_uneven_rows(cx: &mut TestAppContext) {
+        let (state, _, cx) = uneven(cx, 12, gpui::ListAlignment::Top, false);
+        let target = gpui::ScrollbarTarget::from(&state);
+        let all: f32 = (0..12).map(row_height).sum();
+        target.drag_started();
+        // Some rows are still unmeasured, so this is close rather than exact.
+        assert!((f32::from(target.max()) - (all - 200.)).abs() < 30.);
+        target.scroll_to(px(90.));
+        cx.update(|window, _| window.refresh());
+        cx.run_until_parked();
+        assert!((list_top(&state) - 90.).abs() < 0.1);
+        assert!((f32::from(target.scrolled()) - 90.).abs() < 0.1);
+        target.scroll_to(px(1e6));
+        target.drag_ended();
+        cx.update(|window, _| window.refresh());
+        cx.run_until_parked();
+        assert!((list_top(&state) - (all - 200.)).abs() < 0.1);
+    }
+
+    #[gpui::test]
+    fn a_scroll_bar_reaches_rows_that_were_never_seen(cx: &mut TestAppContext) {
+        let (state, _, cx) = uneven(cx, 2000, gpui::ListAlignment::Top, false);
+        let target = gpui::ScrollbarTarget::from(&state);
+        target.drag_started();
+        let max = target.max();
+        assert!(max > px(60_000.), "{max:?}");
+        target.scroll_to(max / 2.);
+        cx.update(|window, _| window.refresh());
+        cx.run_until_parked();
+        let row = state.logical_scroll_top().item_ix;
+        assert!((950..1050).contains(&row), "{row}");
+        let part = target.scrolled() / target.max();
+        assert!((part - 0.5).abs() < 0.02, "{part}");
+        target.scroll_to(target.max());
+        target.drag_ended();
+        cx.update(|window, _| window.refresh());
+        cx.run_until_parked();
+        assert!(state.logical_scroll_top().item_ix > 1980);
     }
 
     #[gpui::test]

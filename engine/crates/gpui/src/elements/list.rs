@@ -135,7 +135,7 @@ impl ListState {
         WeakListState(Rc::downgrade(&self.0))
     }
 
-    fn smooth_scroll(&self) -> Option<Rc<SmoothScroll>> {
+    pub(crate) fn smooth_scroll(&self) -> Option<Rc<SmoothScroll>> {
         self.0.borrow().smooth_scroll.clone()
     }
 
@@ -155,6 +155,48 @@ impl ListState {
         let height = state.last_layout_bounds.unwrap_or_default().size.height;
         let top = state.settled_scroll_top();
         state.scroll_to_delta(&top, height, -delta);
+    }
+
+    /// How far it can scroll, taking unmeasured items to be as tall as the average one.
+    pub(crate) fn estimated_max(&self) -> Pixels {
+        let state = self.0.borrow();
+        let padding = state.last_padding.unwrap_or_default();
+        let height = state.last_layout_bounds.unwrap_or_default().size.height;
+        let all = state.estimated_top(state.items.summary().count);
+        (all + padding.top + padding.bottom - height).max(px(0.))
+    }
+
+    pub(crate) fn estimated_scrolled(&self) -> Pixels {
+        let state = self.0.borrow();
+        let top = state.settled_scroll_top();
+        state.estimated_top(top.item_ix) + top.offset_in_item
+    }
+
+    pub(crate) fn scroll_to_estimated(&self, scrolled: Pixels) {
+        let top = {
+            let state = self.0.borrow();
+            let (mut low, mut high) = (0, state.items.summary().count);
+            // The last item that starts at or above it.
+            while low + 1 < high {
+                let middle = low + (high - low) / 2;
+                if state.estimated_top(middle) <= scrolled {
+                    low = middle;
+                } else {
+                    high = middle;
+                }
+            }
+            ListOffset {
+                item_ix: low,
+                offset_in_item: (scrolled - state.estimated_top(low)).max(px(0.)),
+            }
+        };
+        self.0.borrow_mut().follow_state.stop_following();
+        self.scroll_to(top);
+    }
+
+    pub(crate) fn hold_average(&self, hold: bool) {
+        let mut state = self.0.borrow_mut();
+        state.dragged_average = hold.then(|| state.average_height());
     }
 
     /// Tells the scroll handler about a frame of a glide.
@@ -187,6 +229,8 @@ struct StateInner {
     pending_scroll: Option<PendingScroll>,
     follow_state: FollowState,
     smooth_scroll: Option<Rc<SmoothScroll>>,
+    /// The height taken for unmeasured items, held still during a drag of the scroll bar.
+    dragged_average: Option<Pixels>,
     /// Where the last layout put the top, which the logical one may leave open.
     last_scroll_top: ListOffset,
 }
@@ -467,6 +511,7 @@ impl ListState {
             pending_scroll: None,
             follow_state: FollowState::default(),
             smooth_scroll: None,
+            dragged_average: None,
             last_scroll_top: ListOffset::default(),
         })));
         this.splice(0..0, item_count);
@@ -1270,6 +1315,24 @@ impl StateInner {
             Some(top) if !self.follow_state.is_following() => top,
             _ => self.last_scroll_top,
         }
+    }
+
+    fn average_height(&self) -> Pixels {
+        let summary = self.items.summary();
+        self.dragged_average.unwrap_or_else(|| {
+            if summary.rendered_count == 0 {
+                px(0.)
+            } else {
+                summary.height / summary.rendered_count as f32
+            }
+        })
+    }
+
+    fn estimated_top(&self, item_ix: usize) -> Pixels {
+        let mut cursor = self.items.cursor::<ListItemSummary>(());
+        cursor.seek(&Count(item_ix), Bias::Right);
+        let before = cursor.start();
+        before.height + self.average_height() * before.unrendered_count as f32
     }
 
     /// Whether items are unmeasured before and from `item_ix`.

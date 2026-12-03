@@ -1,19 +1,88 @@
+use crate::smooth_scroll::SmoothScroll;
 use crate::{
     App, AppContext as _, Bounds, DispatchPhase, Element, ElementId, GlobalElementId, Hitbox,
-    HitboxBehavior, Hsla, InspectorElementId, IntoElement, LayoutId, MouseButton, MouseDownEvent,
-    MouseMoveEvent, MouseUpEvent, PaintQuad, Pixels, Position, ScrollHandle, Style, Window, point,
-    px, relative, size,
+    HitboxBehavior, Hsla, InspectorElementId, IntoElement, LayoutId, ListState, MouseButton,
+    MouseDownEvent, MouseMoveEvent, MouseUpEvent, PaintQuad, Pixels, Position, ScrollHandle, Style,
+    Window, point, px, relative, size,
 };
 use std::{cell::Cell, panic::Location, rc::Rc};
 
-/// A vertical scroll bar for the area that `handle` tracks.
+/// What a [`Scrollbar`] shows and drags.
+#[derive(Clone)]
+pub enum ScrollbarTarget {
+    /// The area a handle tracks.
+    Handle(ScrollHandle),
+    /// A [`list`](crate::list). Rows that haven't been measured count as average ones.
+    List(ListState),
+}
+
+impl From<&ScrollHandle> for ScrollbarTarget {
+    fn from(handle: &ScrollHandle) -> Self {
+        Self::Handle(handle.clone())
+    }
+}
+
+impl From<&ListState> for ScrollbarTarget {
+    fn from(list: &ListState) -> Self {
+        Self::List(list.clone())
+    }
+}
+
+impl ScrollbarTarget {
+    pub(crate) fn max(&self) -> Pixels {
+        match self {
+            Self::Handle(handle) => handle.max_offset().y,
+            Self::List(list) => list.estimated_max(),
+        }
+    }
+
+    pub(crate) fn scrolled(&self) -> Pixels {
+        match self {
+            Self::Handle(handle) => -handle.offset().y,
+            Self::List(list) => list.estimated_scrolled(),
+        }
+    }
+
+    fn smooth_scroll(&self) -> Option<Rc<SmoothScroll>> {
+        match self {
+            Self::Handle(handle) => handle.smooth_scroll(),
+            Self::List(list) => list.smooth_scroll(),
+        }
+    }
+
+    pub(crate) fn scroll_to(&self, scrolled: Pixels) {
+        match self {
+            Self::Handle(handle) => {
+                let mut offset = handle.offset();
+                offset.y = -scrolled;
+                handle.set_offset(offset);
+            }
+            Self::List(list) => list.scroll_to_estimated(scrolled),
+        }
+    }
+
+    /// A list's heights change as rows are measured, so they hold still for a drag.
+    pub(crate) fn drag_started(&self) {
+        if let Self::List(list) = self {
+            list.hold_average(true);
+        }
+    }
+
+    pub(crate) fn drag_ended(&self) {
+        if let Self::List(list) = self {
+            list.hold_average(false);
+        }
+    }
+}
+
+/// A vertical scroll bar for the area that `target` tracks: a [`ScrollHandle`] or [`ListState`].
 ///
 /// Make it a later sibling of that area, in a relatively positioned parent of the same height.
 /// With `smooth_scroll` on the area, the thumb glides along wherever the content does.
-pub fn scrollbar(id: impl Into<ElementId>, handle: &ScrollHandle) -> Scrollbar {
+pub fn scrollbar(id: impl Into<ElementId>, target: impl Into<ScrollbarTarget>) -> Scrollbar {
     Scrollbar {
         id: id.into(),
-        handle: handle.clone(),
+        target: target.into(),
         color: gpui_white(0.35),
         active_color: gpui_white(0.6),
     }
@@ -28,7 +97,7 @@ fn gpui_white(alpha: f32) -> Hsla {
 /// See [`scrollbar`].
 pub struct Scrollbar {
     id: ElementId,
-    handle: ScrollHandle,
+    target: ScrollbarTarget,
     color: Hsla,
     active_color: Hsla,
 }
@@ -145,9 +214,9 @@ impl Element for Scrollbar {
         window: &mut Window,
         _: &mut App,
     ) {
-        let handle = self.handle.clone();
-        let max = handle.max_offset().y;
-        let Some(thumb) = Thumb::new(bounds.size.height, -handle.offset().y, max) else {
+        let target = self.target.clone();
+        let max = target.max();
+        let Some(thumb) = Thumb::new(bounds.size.height, target.scrolled(), max) else {
             return;
         };
         let Some(id) = id else {
@@ -165,7 +234,7 @@ impl Element for Scrollbar {
             self.color
         };
         let width = if active { px(8.) } else { px(6.) };
-        let layer = handle.smooth_scroll().map(|smooth| smooth.layer);
+        let layer = target.smooth_scroll().map(|smooth| smooth.layer);
         window.paint_scroll_link(layer, thumb.ratio, |window| {
             let origin = point(bounds.right() - INSET - width, bounds.top() + thumb.top);
             window.paint_quad(
@@ -177,19 +246,18 @@ impl Element for Scrollbar {
 
         let view = window.current_view();
         let scroll_to = {
-            let handle = handle.clone();
+            let target = target.clone();
             move |top: Pixels, window: &mut Window, cx: &mut App| {
-                if let Some(smooth) = handle.smooth_scroll() {
+                if let Some(smooth) = target.smooth_scroll() {
                     smooth.stop(window.scale_factor());
                 }
-                let mut offset = handle.offset();
-                offset.y = -thumb.scrolled(top, max);
-                handle.set_offset(offset);
+                target.scroll_to(thumb.scrolled(top, max));
                 cx.notify(view);
             }
         };
         window.on_mouse_event({
             let (state, hitbox, scroll_to) = (state.clone(), hitbox.clone(), scroll_to.clone());
+            let target = target.clone();
             move |event: &MouseDownEvent, phase, window, cx| {
                 if phase != DispatchPhase::Bubble
                     || event.button != MouseButton::Left
@@ -198,6 +266,7 @@ impl Element for Scrollbar {
                     return;
                 }
                 let at = event.position.y - bounds.top();
+                target.drag_started();
                 if at >= thumb.top && at < thumb.top + thumb.height {
                     state.held.set(Some(at - thumb.top));
                 } else {
@@ -211,6 +280,7 @@ impl Element for Scrollbar {
         });
         window.on_mouse_event({
             let (state, hitbox) = (state.clone(), hitbox.clone());
+            let target = target.clone();
             move |event: &MouseMoveEvent, phase, window, cx| {
                 if phase != DispatchPhase::Capture {
                     return;
@@ -222,6 +292,7 @@ impl Element for Scrollbar {
                         return;
                     }
                     state.held.set(None);
+                    target.drag_ended();
                     cx.notify(view);
                 }
                 if state.hovered.get() != hitbox.is_hovered(window) {
@@ -234,6 +305,7 @@ impl Element for Scrollbar {
                 && event.button == MouseButton::Left
                 && state.held.take().is_some()
             {
+                target.drag_ended();
                 cx.notify(view);
             }
         });

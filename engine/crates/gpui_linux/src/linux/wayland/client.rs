@@ -98,6 +98,7 @@ use crate::linux::{
     wayland::{
         clipboard::{Clipboard, DataOffer, FILE_LIST_MIME_TYPE, offered_mime_types},
         cursor::Cursor,
+        drag_icon::DragIcon,
         serial::{Serial, SerialKind, SerialTracker},
         to_shape,
         window::WaylandWindow,
@@ -399,6 +400,7 @@ pub(crate) struct ExternalDrag {
     source: wl_data_source::WlDataSource,
     bytes: Vec<u8>,
     window: WaylandWindowStatePtr,
+    _icon: Option<DragIcon>,
 }
 
 fn file_uri_list(paths: &FileDragPaths) -> String {
@@ -535,12 +537,24 @@ impl WaylandClientStatePtr {
             data_device_manager.create_data_source(&state.globals.qh, DataSourceKind::Drag);
         source.offer(FILE_LIST_MIME_TYPE.to_string());
         source.set_actions(DndAction::Copy | DndAction::Move);
-        data_device.start_drag(Some(&source), surface, None, serial.as_raw());
+        let icon = paths
+            .image()
+            .and_then(|image| DragIcon::new(image, &state.globals).log_err());
+        data_device.start_drag(
+            Some(&source),
+            surface,
+            icon.as_ref().map(|icon| &icon.surface),
+            serial.as_raw(),
+        );
+        if let Some(icon) = &icon {
+            icon.show();
+        }
 
         state.external_drag = Some(ExternalDrag {
             source,
             bytes: uri_list.into_bytes(),
             window,
+            _icon: icon,
         });
         true
     }

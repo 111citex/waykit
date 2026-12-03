@@ -1,9 +1,9 @@
 use crate::{
     Bounds, Capslock, Context, Empty, IntoElement, Keystroke, LongPressEvent, Modifiers, Pixels,
-    Point, Render, TouchDragEvent, Window, point, seal::Sealed,
+    Point, Render, RenderImage, TouchDragEvent, Window, point, seal::Sealed,
 };
 use smallvec::SmallVec;
-use std::{any::Any, fmt::Debug, ops::Deref, path::PathBuf};
+use std::{any::Any, fmt::Debug, ops::Deref, path::PathBuf, sync::Arc};
 
 /// An event from a platform input source.
 pub trait InputEvent: Sealed + 'static {
@@ -711,17 +711,46 @@ pub enum ExternalDragPayload {
 /// Paths handed to the platform for a native file drag. Directory metadata is
 /// provided by the caller to avoid querying it when the platform drag starts.
 #[derive(Debug, Clone, Default, Eq, PartialEq)]
-pub struct FileDragPaths(SmallVec<[(PathBuf, bool); 2]>);
+pub struct FileDragPaths {
+    entries: SmallVec<[(PathBuf, bool); 2]>,
+    image: Option<DragImage>,
+}
+
+/// A picture shown under the cursor during a native drag.
+#[derive(Debug, Clone, Eq, PartialEq)]
+pub struct DragImage {
+    /// The picture. Only its first frame is shown.
+    pub image: Arc<RenderImage>,
+    /// How many of the picture's pixels make up one logical pixel. Both sides of the picture
+    /// must be divisible by it.
+    pub scale: u32,
+    /// The point in the picture that's held by the cursor, in logical pixels.
+    pub hotspot: Point<Pixels>,
+}
 
 impl FileDragPaths {
     /// Creates a native file-drag payload from paths paired with whether each path is a directory.
     pub fn new(entries: impl IntoIterator<Item = (PathBuf, bool)>) -> Self {
-        Self(entries.into_iter().collect())
+        Self {
+            entries: entries.into_iter().collect(),
+            image: None,
+        }
+    }
+
+    /// Sets the picture shown under the cursor. Only Wayland uses it for now.
+    pub fn with_image(mut self, image: DragImage) -> Self {
+        self.image = Some(image);
+        self
+    }
+
+    /// The picture shown under the cursor, if any.
+    pub fn image(&self) -> Option<&DragImage> {
+        self.image.as_ref()
     }
 
     /// The dragged paths, each paired with whether it is a directory.
     pub fn entries(&self) -> &[(PathBuf, bool)] {
-        &self.0
+        &self.entries
     }
 }
 

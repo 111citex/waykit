@@ -20,7 +20,7 @@
 //!     .child("Hello");
 //! ```
 
-use crate::smooth_scroll::{PIXELS_PER_LINE, SmoothScroll};
+use crate::smooth_scroll::{PIXELS_PER_LINE, ScrollTarget, SmoothScroll};
 #[cfg(debug_assertions)]
 use crate::{PaintQuad, TextAlign};
 
@@ -3295,8 +3295,10 @@ impl Interactivity {
                         let kept = state
                             .smooth_scroll
                             .take()
-                            .filter(|smooth| Rc::ptr_eq(smooth.offset(), offset));
-                        let smooth = kept.unwrap_or_else(|| SmoothScroll::new(offset.clone()));
+                            .filter(|smooth| smooth.scrolls(offset));
+                        let smooth = kept.unwrap_or_else(|| {
+                            SmoothScroll::new(ScrollTarget::Offset(offset.clone()))
+                        });
                         smooth.plan_overscan();
                         state.smooth_scroll = Some(smooth.clone());
                         Some(smooth)

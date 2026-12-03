@@ -251,12 +251,43 @@ impl ScrollMotion for WheelMotion {
     }
 }
 
+/// What a glide scrolls.
+pub(crate) enum ScrollTarget {
+    Offset(Rc<RefCell<Point<Pixels>>>),
+    List(crate::WeakListState),
+}
+
+impl ScrollTarget {
+    fn top(&self) -> Pixels {
+        match self {
+            Self::Offset(offset) => -offset.borrow().y,
+            Self::List(list) => list.upgrade().map_or(px(0.), |list| list.glide_top()),
+        }
+    }
+
+    fn move_by(&self, delta: Pixels, max: Pixels) {
+        match self {
+            Self::Offset(offset) => {
+                let mut offset = offset.borrow_mut();
+                offset.y = (offset.y - delta).clamp(-max, px(0.));
+            }
+            Self::List(list) => {
+                if let Some(list) = list.upgrade() {
+                    list.glide_by(delta);
+                }
+            }
+        }
+    }
+}
+
 /// What a scroll area with `smooth_scroll` keeps between frames.
 pub(crate) struct SmoothScroll {
     pub(crate) layer: ScrollLayerId,
     motion: Arc<WheelMotion>,
     live: Arc<LiveScroll>,
-    offset: Rc<RefCell<Point<Pixels>>>,
+    target: ScrollTarget,
+    /// Whether there are rows above and below that haven't been measured.
+    unmeasured: Cell<(bool, bool)>,
     max: Cell<Pixels>,
     height: Cell<Pixels>,
     /// How much to paint above and below the view in this frame.
@@ -266,13 +297,14 @@ pub(crate) struct SmoothScroll {
 }
 
 impl SmoothScroll {
-    pub(crate) fn new(offset: Rc<RefCell<Point<Pixels>>>) -> Rc<Self> {
+    pub(crate) fn new(target: ScrollTarget) -> Rc<Self> {
         let motion = Arc::new(WheelMotion::default());
         Rc::new(Self {
             layer: ScrollLayerId::new(),
             live: LiveScroll::new(motion.clone()),
             motion,
-            offset,
+            target,
+            unmeasured: Cell::default(),
             max: Cell::default(),
             height: Cell::default(),
             overscan: Cell::default(),
@@ -281,8 +313,12 @@ impl SmoothScroll {
         })
     }
 
-    pub(crate) fn offset(&self) -> &Rc<RefCell<Point<Pixels>>> {
-        &self.offset
+    pub(crate) fn scrolls(&self, offset: &Rc<RefCell<Point<Pixels>>>) -> bool {
+        matches!(&self.target, ScrollTarget::Offset(own) if Rc::ptr_eq(own, offset))
+    }
+
+    pub(crate) fn set_unmeasured(&self, above: bool, below: bool) {
+        self.unmeasured.set((above, below));
     }
 
     /// Called from each prepaint.
@@ -314,12 +350,15 @@ impl SmoothScroll {
     fn follow(&self, scale: f32) {
         let old_scale = self.live.scale();
         let moved = self.live.take_unsynced();
-        let mut offset = self.offset.borrow_mut();
         if moved != 0 {
-            offset.y = (offset.y - px(moved as f32 / old_scale)).clamp(-self.max.get(), px(0.));
+            self.target
+                .move_by(px(moved as f32 / old_scale), self.max.get());
         }
-        self.live
-            .set_room(f32::from(-offset.y), f32::from(self.max.get()), scale);
+        self.live.set_room(
+            f32::from(self.target.top()),
+            f32::from(self.max.get()),
+            scale,
+        );
     }
 
     /// Scrolls down by `delta`. `false` at the end.
@@ -330,8 +369,12 @@ impl SmoothScroll {
         window: &mut Window,
     ) -> bool {
         self.follow(window.scale_factor());
-        let top = -self.offset.borrow().y;
-        let left = self.max.get() - top;
+        // Past what's measured there's no telling, so the way is left open.
+        let far = px(1e6);
+        let (above, below) = self.unmeasured.get();
+        let top = self.target.top();
+        let left = self.max.get() - top + if below { far } else { px(0.) };
+        let top = top + if above { far } else { px(0.) };
         if !self
             .motion
             .add(f64::from(delta), f64::from(top), f64::from(left))
@@ -359,6 +402,12 @@ impl SmoothScroll {
     }
 
     fn frame(self: &Rc<Self>, view: EntityId, window: &mut Window, cx: &mut App) {
+        if let ScrollTarget::List(list) = &self.target
+            && let Some(list) = list.upgrade()
+        {
+            self.follow(window.scale_factor());
+            list.glided(window, cx);
+        }
         if !self.live.is_active() {
             self.running.set(false);
             // Hitboxes and what's under the pointer catch up with where it ended.
@@ -382,9 +431,7 @@ impl SmoothScroll {
             let now = Instant::now();
             let measured = self.last_step.replace(Some(now)).map(|last| now - last);
             let moved = px(self.motion.step(measured));
-            let mut offset = self.offset.borrow_mut();
-            offset.y = (offset.y - moved).clamp(-self.max.get(), px(0.));
-            drop(offset);
+            self.target.move_by(moved, self.max.get());
             cx.notify(view);
         }
         self.schedule(view, window);
@@ -487,7 +534,7 @@ mod tests {
 
     #[test]
     fn more_is_painted_where_a_glide_is_going() {
-        let smooth = SmoothScroll::new(Rc::default());
+        let smooth = SmoothScroll::new(ScrollTarget::Offset(Rc::default()));
         smooth.height.set(px(800.));
         smooth.plan_overscan();
         assert_eq!(smooth.overscan(), (px(160.), px(160.)));
@@ -774,5 +821,143 @@ mod tests {
             assert!(!window.rendered_frame.scene.scroll_layers[0].has_moved());
             assert_eq!(top(&scroll), 120.);
         });
+    }
+
+    /// Rows of different heights: 20, 35, 50, 20, ...
+    fn row_height(ix: usize) -> f32 {
+        20. + (ix % 3) as f32 * 15.
+    }
+
+    struct Uneven {
+        state: gpui::ListState,
+        clicked: Rc<RefCell<Vec<usize>>>,
+    }
+
+    impl Render for Uneven {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            let clicked = self.clicked.clone();
+            gpui::list(self.state.clone(), move |ix, _, _| {
+                let clicked = clicked.clone();
+                div()
+                    .id(ix)
+                    .w_full()
+                    .h(px(row_height(ix)))
+                    .on_click(move |_, _, _| clicked.borrow_mut().push(ix))
+                    .into_any_element()
+            })
+            .smooth_scroll()
+            .w_full()
+            .h(px(200.))
+        }
+    }
+
+    fn uneven(
+        cx: &mut TestAppContext,
+        rows: usize,
+        alignment: gpui::ListAlignment,
+        layers: bool,
+    ) -> (
+        gpui::ListState,
+        Rc<RefCell<Vec<usize>>>,
+        &mut VisualTestContext,
+    ) {
+        let state = gpui::ListState::new(rows, alignment, px(50.));
+        let clicked = Rc::new(RefCell::new(Vec::new()));
+        let (list, clicks) = (state.clone(), clicked.clone());
+        let (_, cx) = cx.add_window_view(move |_, _| Uneven {
+            state: list,
+            clicked: clicks,
+        });
+        let window = cx.window_handle();
+        cx.test_window(window).set_supports_scroll_layers(layers);
+        for _ in 0..2 {
+            cx.update(|window, _| window.refresh());
+            cx.run_until_parked();
+        }
+        cx.simulate_mouse_move(point(px(50.), px(100.)), None, Default::default());
+        (state, clicked, cx)
+    }
+
+    fn wheel(cx: &mut VisualTestContext, lines: f32) {
+        cx.simulate_event(ScrollWheelEvent {
+            position: point(px(50.), px(100.)),
+            delta: ScrollDelta::Lines(point(0., lines)),
+            ..Default::default()
+        });
+    }
+
+    fn list_top(state: &gpui::ListState) -> f32 {
+        let top = state.logical_scroll_top();
+        (0..top.item_ix).map(row_height).sum::<f32>() + f32::from(top.offset_in_item)
+    }
+
+    #[gpui::test]
+    fn uneven_rows_glide(cx: &mut TestAppContext) {
+        let (state, _, cx) = uneven(cx, 300, gpui::ListAlignment::Top, false);
+        wheel(cx, -3.);
+        assert_eq!(list_top(&state), 0.);
+        glide(cx);
+        assert!(
+            (list_top(&state) - 120.).abs() < 0.1,
+            "{}",
+            list_top(&state)
+        );
+        wheel(cx, 3.);
+        glide(cx);
+        assert!(list_top(&state).abs() < 0.1, "{}", list_top(&state));
+    }
+
+    #[gpui::test]
+    fn uneven_rows_stop_at_both_ends(cx: &mut TestAppContext) {
+        let (state, _, cx) = uneven(cx, 12, gpui::ListAlignment::Top, false);
+        for _ in 0..10 {
+            wheel(cx, -3.);
+        }
+        glide(cx);
+        let all: f32 = (0..12).map(row_height).sum();
+        assert!((list_top(&state) - (all - 200.)).abs() < 0.1);
+        for _ in 0..10 {
+            wheel(cx, 3.);
+        }
+        glide(cx);
+        assert!(list_top(&state).abs() < 0.1);
+    }
+
+    #[gpui::test]
+    fn page_keys_glide_uneven_rows(cx: &mut TestAppContext) {
+        let (state, _, cx) = uneven(cx, 300, gpui::ListAlignment::Top, false);
+        cx.simulate_keystrokes("pagedown");
+        assert_eq!(list_top(&state), 0.);
+        glide(cx);
+        assert!(
+            (list_top(&state) - 200.).abs() < 0.1,
+            "{}",
+            list_top(&state)
+        );
+    }
+
+    #[gpui::test]
+    fn rows_that_start_at_the_bottom_glide_up(cx: &mut TestAppContext) {
+        let (state, _, cx) = uneven(cx, 60, gpui::ListAlignment::Bottom, false);
+        let all: f32 = (0..60).map(row_height).sum();
+        wheel(cx, 3.);
+        glide(cx);
+        let top = list_top(&state);
+        assert!((top - (all - 200. - 120.)).abs() < 0.1, "{top} of {all}");
+    }
+
+    #[gpui::test]
+    fn a_click_hits_the_uneven_row_that_is_seen(cx: &mut TestAppContext) {
+        let (state, clicked, cx) = uneven(cx, 300, gpui::ListAlignment::Top, true);
+        wheel(cx, -3.);
+        assert!(cx.update(|window, _| render_thread_glide(window)));
+        assert_eq!(list_top(&state), 0.);
+        // Rows start at 0, 20, 55, 105, 125, 160 and 210, and the view at 120.
+        cx.simulate_click(point(px(50.), px(10.)), Default::default());
+        assert_eq!(*clicked.borrow(), [4]);
+        assert!((list_top(&state) - 120.).abs() < 0.1);
+        // Rows painted above the view keep the ones in it where they were.
+        cx.simulate_click(point(px(50.), px(45.)), Default::default());
+        assert_eq!(*clicked.borrow(), [4, 5]);
     }
 }

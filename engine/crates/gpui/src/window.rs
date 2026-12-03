@@ -4081,6 +4081,17 @@ impl Window {
         Some((mask.bounds, painted))
     }
 
+    /// How much above and below the view to prepare, if a scroll view with `mask` is a layer.
+    pub(crate) fn scroll_layer_overscan(
+        &self,
+        layer: Option<(ScrollLayerId, (Pixels, Pixels))>,
+        mask: &ContentMask<Pixels>,
+    ) -> (Pixels, Pixels) {
+        layer
+            .filter(|(_, overscan)| self.scroll_layer_masks(*overscan, mask).is_some())
+            .map_or_else(Default::default, |(_, overscan)| overscan)
+    }
+
     pub(crate) fn in_scroll_layer(&self) -> bool {
         self.scroll_layer_clip.is_some()
     }

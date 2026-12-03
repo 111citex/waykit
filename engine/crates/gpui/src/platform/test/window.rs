@@ -50,6 +50,7 @@ pub(crate) struct TestWindowState {
     appearance: WindowAppearance,
     external_drag_files: Vec<(PathBuf, bool)>,
     start_external_drag_result: bool,
+    scroll_layers: bool,
 }
 
 #[derive(Clone)]
@@ -115,6 +116,7 @@ impl TestWindow {
             appearance: WindowAppearance::Light,
             external_drag_files: Vec::new(),
             start_external_drag_result: false,
+            scroll_layers: false,
         })))
     }
     pub fn simulate_scheduled_frame(&self) -> bool {
@@ -214,6 +216,11 @@ impl TestWindow {
         let result = callback(event);
         self.0.lock().input_callback = Some(callback);
         !result.propagate
+    }
+
+    /// Has scroll areas paint as layers, as they do where a render thread can move them.
+    pub fn set_supports_scroll_layers(&self, supported: bool) {
+        self.0.lock().scroll_layers = supported;
     }
 
     pub fn external_drag_files(&self) -> Vec<(PathBuf, bool)> {
@@ -472,6 +479,17 @@ impl PlatformWindow for TestWindow {
 
     fn start_window_move(&self) {
         unimplemented!()
+    }
+
+    fn supports_scroll_layers(&self) -> bool {
+        self.0.lock().scroll_layers
+    }
+
+    fn scroll_layer_waker(&self) -> Option<Arc<dyn Fn() + Send + Sync>> {
+        self.0
+            .lock()
+            .scroll_layers
+            .then(|| Arc::new(|| ()) as Arc<dyn Fn() + Send + Sync>)
     }
 
     fn can_start_external_drag(&self) -> bool {

@@ -500,6 +500,31 @@ impl Scene {
         !self.scroll_layers.is_empty() || !self.scroll_links.is_empty()
     }
 
+    /// A finished scene of one live layer, for testing what moves it.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn with_live_layer_for_test(live: &std::sync::Arc<crate::LiveScroll>) -> Self {
+        let bounds = |top: f32, height: f32| {
+            Bounds::new(
+                point(ScaledPixels(0.), ScaledPixels(top)),
+                Size {
+                    width: ScaledPixels(100.),
+                    height: ScaledPixels(height),
+                },
+            )
+        };
+        let mut scene = Self::default();
+        scene.begin_scroll_layer(ScrollLayerStart {
+            id: ScrollLayerId::new(),
+            view: EntityId::from(1),
+            clip: bounds(0., 100.),
+            painted: bounds(-500., 1100.),
+            live: Some(LiveLayer::new(live.clone(), live.mark_painted())),
+        });
+        scene.end_scroll_layer();
+        scene.finish();
+        scene
+    }
+
     /// Whether the render thread may want to show this again with its layers moved.
     pub fn has_live_layers(&self) -> bool {
         self.scroll_layers.iter().any(|layer| layer.live.is_some())

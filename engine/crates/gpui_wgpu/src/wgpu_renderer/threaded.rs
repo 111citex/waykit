@@ -782,4 +782,157 @@ mod tests {
             assert_eq!(harness.shown(), number);
         }
     }
+
+    #[cfg(feature = "test-support")]
+    mod glides {
+        use super::*;
+        use gpui::{LiveScroll, ScrollMotion};
+        use std::sync::atomic::AtomicUsize;
+
+        /// Moves 10 pixels a frame for as many frames as are left.
+        struct Steps(AtomicUsize);
+
+        impl ScrollMotion for Steps {
+            fn step(&self, _: Option<Duration>) -> f32 {
+                let left = self.0.load(Ordering::SeqCst);
+                self.0.store(left.saturating_sub(1), Ordering::SeqCst);
+                if left > 0 { 10. } else { 0. }
+            }
+
+            fn is_active(&self) -> bool {
+                self.0.load(Ordering::SeqCst) > 0
+            }
+        }
+
+        struct Glide {
+            live: Arc<LiveScroll>,
+            steps: Arc<Steps>,
+            shared: Arc<Shared>,
+            mailbox: Arc<FrameMailbox<FramePacket>>,
+            /// What each frame was drawn with: its number, and how far it had moved.
+            drawn: Receiver<(u64, i64)>,
+            thread: Option<JoinHandle<()>>,
+        }
+
+        impl Glide {
+            fn new() -> Self {
+                let steps = Arc::new(Steps(AtomicUsize::new(0)));
+                let live = LiveScroll::new(steps.clone());
+                let (shared, mailbox) =
+                    (Arc::new(Shared::default()), Arc::new(FrameMailbox::new()));
+                let (draw, drawn) = channel();
+                let thread = {
+                    let (shared, mailbox, live) = (shared.clone(), mailbox.clone(), live.clone());
+                    std::thread::spawn(move || {
+                        render_thread(&shared, &mailbox, &|| (), &mut NoPacer, |frame| {
+                            draw.send((frame.number, live.moved())).ok();
+                            (true, false)
+                        })
+                    })
+                };
+                live.set_render_waker(Some({
+                    let mailbox = mailbox.clone();
+                    Arc::new(move || mailbox.nudge())
+                }));
+                live.set_room(0., 10_000., 1.);
+                Self {
+                    live,
+                    steps,
+                    shared,
+                    mailbox,
+                    drawn,
+                    thread: Some(thread),
+                }
+            }
+
+            fn post(&self) {
+                let scene = Scene::with_live_layer_for_test(&self.live);
+                self.shared.post(
+                    &self.mailbox,
+                    FramePacket {
+                        scene,
+                        ..Default::default()
+                    },
+                );
+                self.live.set_may_move(true);
+            }
+
+            fn scroll(&self, steps: usize) {
+                self.steps.0.store(steps, Ordering::SeqCst);
+                self.live.wake();
+            }
+
+            fn drawn(&self) -> (u64, i64) {
+                self.drawn.recv_timeout(SOON).unwrap()
+            }
+
+            fn nothing_more_is_drawn(&self) {
+                assert!(self.drawn.recv_timeout(Duration::from_millis(50)).is_err());
+            }
+        }
+
+        impl Drop for Glide {
+            fn drop(&mut self) {
+                self.mailbox.close();
+                if let Some(thread) = self.thread.take() {
+                    thread.join().ok();
+                }
+            }
+        }
+
+        #[test]
+        fn a_glide_goes_on_by_itself_and_then_rests() {
+            let glide = Glide::new();
+            glide.post();
+            assert_eq!(glide.drawn(), (1, 0));
+            glide.scroll(5);
+            for step in 1..=5 {
+                assert_eq!(glide.drawn(), (1, step * 10));
+            }
+            glide.nothing_more_is_drawn();
+        }
+
+        #[test]
+        fn a_glide_stops_where_the_painted_rows_do_and_goes_on_with_more() {
+            let glide = Glide::new();
+            glide.post();
+            glide.drawn();
+            glide.scroll(80);
+            while glide.live.moved() < 500 {
+                glide.drawn();
+            }
+            std::thread::sleep(Duration::from_millis(20));
+            assert_eq!(glide.live.moved(), 500);
+            glide.live.take_unsynced();
+            glide.live.set_room(500., 10_000., 1.);
+            glide.post();
+            let start = Instant::now();
+            while glide.live.moved() < 800 {
+                assert!(start.elapsed() < SOON, "stuck at {}", glide.live.moved());
+                std::thread::yield_now();
+            }
+        }
+
+        #[test]
+        fn a_glide_does_not_go_on_over_a_surface_that_changed() {
+            let glide = Glide::new();
+            glide.post();
+            glide.drawn();
+            glide.shared.invalidate_frames();
+            glide.scroll(5);
+            glide.nothing_more_is_drawn();
+            glide.post();
+            assert_eq!(glide.drawn().0, 2);
+        }
+
+        #[test]
+        fn closing_in_the_middle_of_a_glide_ends_the_thread() {
+            let glide = Glide::new();
+            glide.post();
+            glide.drawn();
+            glide.scroll(usize::MAX);
+            glide.drawn();
+            drop(glide);
+        }
+    }
 }

@@ -639,4 +639,140 @@ mod tests {
         cx.simulate_event(wheel(ScrollDelta::Pixels(point(px(0.), px(-10.)))));
         assert!((top(&outer) - after - 10.).abs() < 0.1);
     }
+
+    struct Rows {
+        scroll: ScrollHandle,
+        clicked: Vec<usize>,
+        header_clicks: usize,
+    }
+
+    impl Render for Rows {
+        fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+            div()
+                .flex()
+                .flex_col()
+                .size_full()
+                .child(
+                    div()
+                        .id("header")
+                        .flex_none()
+                        .h(px(100.))
+                        .w_full()
+                        .on_click(cx.listener(|this, _, _, _| this.header_clicks += 1)),
+                )
+                .child(
+                    div()
+                        .id("rows")
+                        .flex_none()
+                        .h(px(200.))
+                        .w_full()
+                        .overflow_y_scroll()
+                        .track_scroll(&self.scroll)
+                        .smooth_scroll()
+                        .children((0..200).map(|ix| {
+                            div()
+                                .id(ix)
+                                .h(px(20.))
+                                .w_full()
+                                .on_click(cx.listener(move |this, _, _, _| this.clicked.push(ix)))
+                        })),
+                )
+        }
+    }
+
+    /// Rows in a layer that's been wheeled by a notch, and moved by the render thread alone.
+    fn moved_rows(
+        cx: &mut TestAppContext,
+    ) -> (gpui::Entity<Rows>, ScrollHandle, &mut VisualTestContext) {
+        let scroll = ScrollHandle::new();
+        let handle = scroll.clone();
+        let (view, cx) = cx.add_window_view(move |_, _| Rows {
+            scroll: handle,
+            clicked: Vec::new(),
+            header_clicks: 0,
+        });
+        let window = cx.window_handle();
+        cx.test_window(window).set_supports_scroll_layers(true);
+        // The first draw makes it a layer, and the second one lets it move.
+        for _ in 0..2 {
+            cx.update(|window, _| window.refresh());
+            cx.run_until_parked();
+        }
+        let position = point(px(50.), px(150.));
+        cx.simulate_mouse_move(position, None, Default::default());
+        cx.simulate_event(ScrollWheelEvent {
+            position,
+            delta: ScrollDelta::Lines(point(0., -3.)),
+            ..Default::default()
+        });
+        cx.update(|window, _| render_thread_glide(window));
+        (view, scroll, cx)
+    }
+
+    /// What the render thread does, with the main thread doing nothing.
+    fn render_thread_glide(window: &mut Window) -> bool {
+        let mut shown = crate::Scene::default();
+        window.rendered_frame.scene.copy_for_rendering(&mut shown);
+        let start = Instant::now();
+        let mut moved = false;
+        for frame in 0..100 {
+            let advance = shown.advance_live_layers(start + ms(frame * 6));
+            moved |= advance.changed;
+            if !advance.active {
+                break;
+            }
+        }
+        moved
+    }
+
+    #[gpui::test]
+    fn the_render_thread_moves_rows_with_the_main_thread_idle(cx: &mut TestAppContext) {
+        let (_, scroll, cx) = moved_rows(cx);
+        assert_eq!(top(&scroll), 0.);
+        cx.update(|window, _| window.refresh());
+        cx.run_until_parked();
+        assert_eq!(top(&scroll), 120.);
+    }
+
+    #[gpui::test]
+    fn a_click_hits_the_row_that_is_seen(cx: &mut TestAppContext) {
+        let (view, _, cx) = moved_rows(cx);
+        cx.simulate_click(point(px(50.), px(110.)), Default::default());
+        assert_eq!(view.read_with(cx, |rows, _| rows.clicked.clone()), [6]);
+    }
+
+    #[gpui::test]
+    fn rows_painted_past_the_view_cannot_be_clicked(cx: &mut TestAppContext) {
+        let (view, _, cx) = moved_rows(cx);
+        cx.simulate_click(point(px(50.), px(95.)), Default::default());
+        cx.simulate_click(point(px(50.), px(305.)), Default::default());
+        let (clicked, header) =
+            view.read_with(cx, |rows, _| (rows.clicked.clone(), rows.header_clicks));
+        assert_eq!((clicked, header), (vec![], 1));
+    }
+
+    #[gpui::test]
+    fn the_wheel_does_not_make_moved_rows_redraw_first(cx: &mut TestAppContext) {
+        let (_, scroll, cx) = moved_rows(cx);
+        let position = point(px(50.), px(150.));
+        cx.update(|window, _| {
+            let layer = &window.rendered_frame.scene.scroll_layers[0];
+            assert!(layer.has_moved());
+        });
+        cx.simulate_mouse_move(position, None, Default::default());
+        cx.update(|window, _| {
+            assert!(window.rendered_frame.scene.scroll_layers[0].has_moved());
+        });
+        // Looked at right away, since handling the press may redraw later anyway.
+        cx.update(|window, cx| {
+            let press = gpui::MouseDownEvent {
+                position,
+                click_count: 1,
+                ..Default::default()
+            };
+            window.dispatch_event(gpui::PlatformInput::MouseDown(press), cx);
+            assert!(!window.rendered_frame.scene.scroll_layers[0].has_moved());
+            assert_eq!(top(&scroll), 120.);
+        });
+    }
 }

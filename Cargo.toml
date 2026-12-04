@@ -11,14 +11,28 @@ publish = false
 exclude = ["engine"]
 
 [features]
-default = ["onest-font"]
+default = ["onest-font", "video"]
 # Includes the Onest font, and uses it for text that isn't given another.
 onest-font = []
+# Plays video and sound.
+video = ["dep:alhazen-core"]
 
 [dependencies]
 gpui = { path = "engine/crates/gpui", package = "gpui-ce" }
 gpui_platform = { path = "engine/crates/gpui_platform", package = "gpui_ce_platform", features = ["wayland"] }
 flate2 = "1"
+alhazen-core = { version = "0.7.3", optional = true }
 
 [dev-dependencies]
 tempfile = "3"
+
+# Decoding unoptimized is many times slower than real time.
+[profile.dev.package.rav1d]
+opt-level = 3
+
+[profile.dev.package.vp9-mt]
+opt-level = 3
+
+[[example]]
+name = "video"
+required-features = ["video"]

@@ -1,0 +1,420 @@
+//! Plays video and sound, with [alhazen](https://github.com/alhazen-rs/alhazen-core).
+
+use alhazen_core::{Player, PlayerConfig, Source, VideoFrame};
+pub use alhazen_core::{PlayerEvent, PlayerState};
+use gpui::{
+    App, AppContext, Bounds, Context, Corners, DevicePixels, Element, ElementId, Entity, EntityId,
+    EventEmitter, GlobalElementId, InspectorElementId, IntoElement, LayoutId, ObjectFit, Pixels,
+    Refineable as _, Size, Style, StyleRefinement, Styled, Task, VideoFrameParams, Window, size,
+};
+use std::{
+    collections::HashSet,
+    mem, panic,
+    sync::{
+        Arc,
+        atomic::{AtomicU64, Ordering},
+    },
+    time::Duration,
+};
+
+/// How often a due frame is looked for while playing. Display frames are longer than this.
+const LOOK_FOR_FRAME_EVERY: Duration = Duration::from_millis(2);
+
+/// How often what happened to a player is looked for.
+const LOOK_EVERY: Duration = Duration::from_millis(16);
+
+/// Plays one video. Show it with [`video`].
+pub struct VideoPlayer {
+    /// Names the video's texture.
+    id: u64,
+    player: Option<Arc<Player>>,
+    state: PlayerState,
+    frame: Option<VideoFrame>,
+    /// Goes up with each frame shown.
+    number: u64,
+    shown_size: Option<(u32, u32)>,
+    plays: bool,
+    volume: f32,
+    muted: bool,
+    speed: f64,
+    /// What shows it, to be drawn again for the next frame.
+    views: HashSet<EntityId>,
+    _open: Task<()>,
+    _watch: Option<Task<()>>,
+}
+
+impl EventEmitter<PlayerEvent> for VideoPlayer {}
+
+impl VideoPlayer {
+    /// Opens a file's path or a URL, without blocking.
+    pub fn new(source: impl Into<String>, cx: &mut Context<Self>) -> Self {
+        static NEXT_ID: AtomicU64 = AtomicU64::new(0);
+        let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
+        cx.on_release(move |_, cx| cx.drop_video(id, None)).detach();
+        let source = source.into();
+        let open = cx.spawn(async move |this, cx| {
+            let opened = cx
+                .background_executor()
+                .spawn(async move {
+                    let config = PlayerConfig {
+                        prefer_hardware: true,
+                        ..PlayerConfig::default()
+                    };
+                    Player::open(Source::parse(&source)?, config).map(Arc::new)
+                })
+                .await;
+            let player = match opened {
+                Ok(player) => player,
+                Err(error) => {
+                    let error = Arc::new(error);
+                    this.update(cx, |this, cx| {
+                        this.state = PlayerState::Error(error.clone());
+                        cx.emit(PlayerEvent::Error(error));
+                        cx.notify();
+                    })
+                    .ok();
+                    return;
+                }
+            };
+            let events = player.events();
+            let ready = this.update(cx, |this, cx| {
+                player.set_volume(this.volume);
+                player.set_muted(this.muted);
+                player.set_speed(this.speed);
+                player.set_max_output_size(this.shown_size);
+                if this.plays {
+                    player.play();
+                }
+                this.state = player.state();
+                this.watch(player.clone(), cx);
+                this.player = Some(player);
+                cx.notify();
+            });
+            if ready.is_err() {
+                return;
+            }
+            loop {
+                let happened: Vec<_> = events.try_iter().collect();
+                if !happened.is_empty() {
+                    let updated = this.update(cx, |this, cx| {
+                        for event in happened {
+                            if let PlayerEvent::StateChanged(state) = &event {
+                                this.state = state.clone();
+                            }
+                            cx.emit(event);
+                        }
+                        cx.notify();
+                    });
+                    if updated.is_err() {
+                        break;
+                    }
+                }
+                cx.background_executor().timer(LOOK_EVERY).await;
+            }
+        });
+        Self {
+            id,
+            player: None,
+            state: PlayerState::Loading,
+            frame: None,
+            number: 0,
+            shown_size: None,
+            plays: false,
+            volume: 1.,
+            muted: false,
+            speed: 1.,
+            views: HashSet::new(),
+            _open: open,
+            _watch: None,
+        }
+    }
+
+    /// Plays, or goes on. It may be called before the video is open.
+    pub fn play(&mut self, cx: &mut Context<Self>) {
+        self.plays = true;
+        if let Some(player) = &self.player {
+            player.play();
+        }
+        cx.notify();
+    }
+
+    /// Pauses.
+    pub fn pause(&mut self, cx: &mut Context<Self>) {
+        self.plays = false;
+        if let Some(player) = &self.player {
+            player.pause();
+        }
+        cx.notify();
+    }
+
+    /// Goes to a moment.
+    pub fn seek(&mut self, to: Duration, cx: &mut Context<Self>) {
+        if let Some(player) = &self.player {
+            player.seek(to);
+        }
+        cx.notify();
+    }
+
+    /// Sets the volume, from 0 to 1.
+    pub fn set_volume(&mut self, volume: f32, cx: &mut Context<Self>) {
+        self.volume = volume.clamp(0., 1.);
+        if let Some(player) = &self.player {
+            player.set_volume(self.volume);
+        }
+        cx.notify();
+    }
+
+    /// Sets whether it's silent.
+    pub fn set_muted(&mut self, muted: bool, cx: &mut Context<Self>) {
+        self.muted = muted;
+        if let Some(player) = &self.player {
+            player.set_muted(muted);
+        }
+        cx.notify();
+    }
+
+    /// Sets how fast it plays. 1 is as it was recorded.
+    pub fn set_speed(&mut self, speed: f64, cx: &mut Context<Self>) {
+        self.speed = speed;
+        if let Some(player) = &self.player {
+            player.set_speed(speed);
+        }
+        cx.notify();
+    }
+
+    /// What it's doing.
+    pub fn state(&self) -> &PlayerState {
+        &self.state
+    }
+
+    /// Whether it's playing now.
+    pub fn is_playing(&self) -> bool {
+        matches!(self.state, PlayerState::Playing)
+    }
+
+    /// Where it is.
+    pub fn position(&self) -> Duration {
+        self.player
+            .as_ref()
+            .map_or(Duration::ZERO, |player| player.position())
+    }
+
+    /// How long it is, if that's known.
+    pub fn duration(&self) -> Option<Duration> {
+        self.player.as_ref().and_then(|player| player.duration())
+    }
+
+    /// What's decoding it, and how many frames came too late to be shown.
+    pub fn stats(&self) -> Option<(&'static str, u64)> {
+        let stats = self.player.as_ref()?.stats();
+        Some((stats.video_backend.unwrap_or("none"), stats.frames_dropped))
+    }
+
+    /// How many frames were shown.
+    pub fn frames_shown(&self) -> u64 {
+        self.number
+    }
+
+    /// Has what shows it drawn again whenever another frame is due, and not before.
+    fn watch(&mut self, player: Arc<Player>, cx: &mut Context<Self>) {
+        self._watch = Some(cx.spawn(async move |this, cx| {
+            let mut last = None;
+            loop {
+                let executor = cx.background_executor().clone();
+                let player = player.clone();
+                // Not on the main thread, which has other things to do.
+                let due = cx
+                    .background_executor()
+                    .spawn(async move {
+                        loop {
+                            let every = if matches!(player.state(), PlayerState::Playing) {
+                                LOOK_FOR_FRAME_EVERY
+                            } else {
+                                LOOK_EVERY
+                            };
+                            executor.timer(every).await;
+                            let due = player.current_frame().map(|frame| frame.pts());
+                            if due != last {
+                                break due;
+                            }
+                        }
+                    })
+                    .await;
+                last = due;
+                let updated = this.update(cx, |this, cx| {
+                    for view in mem::take(&mut this.views) {
+                        AppContext::notify(&mut **cx, view);
+                    }
+                });
+                if updated.is_err() {
+                    break;
+                }
+            }
+        }));
+    }
+
+    /// Takes the frame that's due now. Whether it's another one than before.
+    fn take_due_frame(&mut self) -> bool {
+        let Some(due) = self
+            .player
+            .as_ref()
+            .and_then(|player| player.current_frame())
+        else {
+            return false;
+        };
+        let is_new = match (&self.frame, &due) {
+            (Some(VideoFrame::Bgra { bgra: old, .. }), VideoFrame::Bgra { bgra, .. }) => {
+                !Arc::ptr_eq(old, bgra)
+                    || self.frame.as_ref().map(VideoFrame::pts) != Some(due.pts())
+            }
+            _ => true,
+        };
+        if is_new {
+            self.frame = Some(due);
+            self.number += 1;
+        }
+        is_new
+    }
+
+    fn set_shown_size(&mut self, shown: (u32, u32)) {
+        if self.shown_size != Some(shown) {
+            self.shown_size = Some(shown);
+            if let Some(player) = &self.player {
+                player.set_max_output_size(Some(shown));
+            }
+        }
+    }
+
+    fn is_busy(&self) -> bool {
+        matches!(self.state, PlayerState::Playing | PlayerState::Buffering)
+    }
+}
+
+/// Shows what `player` plays. Style it like a `div`.
+pub fn video(player: &Entity<VideoPlayer>) -> Video {
+    Video {
+        player: player.clone(),
+        style: StyleRefinement::default(),
+        fit: ObjectFit::Contain,
+    }
+}
+
+/// Shows what a [`VideoPlayer`] plays. Made by [`video`].
+pub struct Video {
+    player: Entity<VideoPlayer>,
+    style: StyleRefinement,
+    fit: ObjectFit,
+}
+
+impl Video {
+    /// Sets how the picture fills its place. It's all shown unless this says otherwise.
+    pub fn object_fit(mut self, fit: ObjectFit) -> Self {
+        self.fit = fit;
+        self
+    }
+}
+
+impl Styled for Video {
+    fn style(&mut self) -> &mut StyleRefinement {
+        &mut self.style
+    }
+}
+
+impl IntoElement for Video {
+    type Element = Self;
+
+    fn into_element(self) -> Self {
+        self
+    }
+}
+
+impl Element for Video {
+    type RequestLayoutState = ();
+    type PrepaintState = ();
+
+    fn id(&self) -> Option<ElementId> {
+        None
+    }
+
+    fn source_location(&self) -> Option<&'static panic::Location<'static>> {
+        None
+    }
+
+    fn request_layout(
+        &mut self,
+        _: Option<&GlobalElementId>,
+        _: Option<&InspectorElementId>,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> (LayoutId, ()) {
+        let mut style = Style::default();
+        style.refine(&self.style);
+        (window.request_layout(style, [], cx), ())
+    }
+
+    fn prepaint(
+        &mut self,
+        _: Option<&GlobalElementId>,
+        _: Option<&InspectorElementId>,
+        _: Bounds<Pixels>,
+        _: &mut (),
+        _: &mut Window,
+        _: &mut App,
+    ) {
+    }
+
+    fn paint(
+        &mut self,
+        _: Option<&GlobalElementId>,
+        _: Option<&InspectorElementId>,
+        bounds: Bounds<Pixels>,
+        _: &mut (),
+        _: &mut (),
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        let scale = window.scale_factor();
+        let device = |length: Pixels| (f32::from(length) * scale).round().max(1.) as u32;
+        let shown = (device(bounds.size.width), device(bounds.size.height));
+        let mut style = Style::default();
+        style.refine(&self.style);
+        let corners: Corners<Pixels> = style
+            .corner_radii
+            .to_pixels(window.rem_size())
+            .clamp_radii_for_quad_size(bounds.size);
+        let fit = &self.fit;
+        let view = window.current_view();
+        let (id, number, frame) = self.player.update(cx, |player, _| {
+            player.set_shown_size(shown);
+            player.views.insert(view);
+            player.take_due_frame();
+            (player.id, player.number, player.frame.clone())
+        });
+        if let Some(VideoFrame::Bgra {
+            width,
+            height,
+            bgra,
+            ..
+        }) = &frame
+        {
+            let frame_size: Size<DevicePixels> =
+                size(DevicePixels(*width as i32), DevicePixels(*height as i32));
+            let place = fit.get_bounds(bounds, frame_size);
+            window.paint_video(
+                bounds,
+                place,
+                corners,
+                style.corner_smoothing.unwrap_or(0.),
+                VideoFrameParams {
+                    video: id,
+                    size: frame_size,
+                    number,
+                    bgra,
+                },
+            );
+        }
+        if self.player.read(cx).is_busy() {
+            window.request_full_frame_rate();
+        }
+    }
+}

@@ -492,6 +492,37 @@ impl PlatformWindow for TestWindow {
             .then(|| Arc::new(|| ()) as Arc<dyn Fn() + Send + Sync>)
     }
 
+    fn render_picture(
+        &self,
+        scene: &crate::Scene,
+        size: Size<crate::DevicePixels>,
+    ) -> anyhow::Result<Vec<u8>> {
+        let mut pixels = Vec::new();
+        for y in 0..size.height.0 {
+            for x in 0..size.width.0 {
+                // The topmost quad is what's seen. Nothing else is drawn.
+                let at = crate::point(
+                    crate::ScaledPixels(x as f32 + 0.5),
+                    crate::ScaledPixels(y as f32 + 0.5),
+                );
+                let color = scene
+                    .quads
+                    .iter()
+                    .rev()
+                    .filter(|quad| quad.content_mask.bounds.contains(&at))
+                    .find(|quad| quad.bounds.contains(&at))
+                    .and_then(|quad| quad.background.as_solid())
+                    .map_or([0; 3], |color| {
+                        let color = crate::hsla_to_rgba(color);
+                        [color.red, color.green, color.blue].map(|part| (part * 255.) as u8)
+                    });
+                pixels.extend_from_slice(&color);
+                pixels.push(255);
+            }
+        }
+        Ok(pixels)
+    }
+
     fn can_start_external_drag(&self) -> bool {
         true
     }

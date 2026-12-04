@@ -256,6 +256,27 @@ impl ThreadedRenderer {
         true
     }
 
+    /// Draws `scene` into memory, and gives back the RGBA pixels of its top left corner. Waits for
+    /// a frame that's being drawn.
+    pub fn render_picture(
+        &self,
+        scene: &Scene,
+        size: Size<DevicePixels>,
+    ) -> anyhow::Result<Vec<u8>> {
+        let mut renderer = self.renderer.lock();
+        if self.thread.is_none() {
+            return renderer.render_picture(scene, size);
+        }
+        anyhow::ensure!(renderer.resources.is_some(), "the GPU is gone");
+        let mut atlas = AtlasFrame::default();
+        self.atlas.capture_frame(&mut atlas);
+        atlas.flush_uploads(&renderer.resources().queue);
+        std::mem::swap(&mut renderer.frame_atlas, &mut atlas);
+        let picture = renderer.render_picture(scene, size);
+        std::mem::swap(&mut renderer.frame_atlas, &mut atlas);
+        picture
+    }
+
     /// Whether the last frame never reached the screen, with no newer one on its way.
     pub fn take_failed_frame(&self) -> bool {
         self.shared.frame_failed.swap(false, Ordering::AcqRel) && !self.mailbox.has_pending()

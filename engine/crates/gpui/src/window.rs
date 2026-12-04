@@ -1394,6 +1394,8 @@ pub struct Window {
     pub(crate) root: Option<AnyView>,
     pub(crate) element_id_stack: SmallVec<[ElementId; 32]>,
     pub(crate) text_style_stack: Vec<TextStyleRefinement>,
+    pub(crate) drag_label_scene: Option<crate::drag_picture::DragLabelScene>,
+    pub(crate) drag_label_to_paint: Option<(AnyElement, Size<Pixels>, Point<Pixels>)>,
     pub(crate) measurement_direction: ResolvedDirection,
     pub(crate) measurement_unicode_bidi: UnicodeBidi,
     pub(crate) rendered_entity_stack: Vec<EntityId>,
@@ -2165,6 +2167,8 @@ impl Window {
             root: None,
             element_id_stack: SmallVec::default(),
             text_style_stack: Vec::new(),
+            drag_label_scene: None,
+            drag_label_to_paint: None,
             measurement_direction: ResolvedDirection::LeftToRight,
             measurement_unicode_bidi: UnicodeBidi::Normal,
             rendered_entity_stack: Vec::new(),
@@ -3642,6 +3646,8 @@ impl Window {
             element.prepaint_as_root(Point::default(), root_size.into(), self, cx);
             prompt_element = Some(element);
             self.prompt = Some(prompt);
+        } else if self.draw_drag_label_scene(cx) {
+            // The label is drawn for its picture in this frame.
         } else if let Some(active_drag) = cx.active_drag.take() {
             let mut element = active_drag.view.clone().into_any_element();
             let offset = self.mouse_position() - active_drag.cursor_offset;
@@ -3667,6 +3673,8 @@ impl Window {
             prompt_element.paint(self, cx);
         } else if let Some(mut drag_element) = active_drag_element {
             drag_element.paint(self, cx);
+        } else if self.drag_label_to_paint.is_some() {
+            self.paint_drag_label_scene(cx);
         } else if let Some(mut tooltip_element) = tooltip_element {
             tooltip_element.paint(self, cx);
         }
@@ -6558,6 +6566,19 @@ impl Window {
         };
         let Some(payload) = payload_source(self, cx) else {
             return;
+        };
+        let payload = match payload {
+            crate::ExternalDragPayload::Files(paths) if paths.image().is_none() => {
+                let paths = match self.drag_label_picture() {
+                    Ok(image) => paths.with_image(image),
+                    Err(error) => {
+                        log::debug!("no picture of the drag: {error:#}");
+                        paths
+                    }
+                };
+                crate::ExternalDragPayload::Files(paths)
+            }
+            payload => payload,
         };
         if self.platform_window.start_external_drag(&payload)
             && cx.hand_active_drag_to_platform(self.handle.window_id())

@@ -1121,6 +1121,11 @@ pub trait PlatformWindow: HasWindowHandle + HasDisplayHandle {
         None
     }
 
+    /// Draws `scene` into memory, and gives back the RGBA pixels of its top left corner.
+    fn render_picture(&self, _scene: &Scene, _size: Size<DevicePixels>) -> Result<Vec<u8>> {
+        anyhow::bail!("this platform cannot draw pictures")
+    }
+
     /// Renders the given scene to a texture and returns the pixel data as an RGBA image.
     /// This does not present the frame to screen - useful for visual testing where we want
     /// to capture what would be rendered without displaying it or requiring the window to be visible.

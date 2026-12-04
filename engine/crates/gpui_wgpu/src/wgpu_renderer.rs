@@ -22,6 +22,8 @@ mod frame;
 #[cfg(all(feature = "test-support", not(target_family = "wasm")))]
 mod headless;
 mod path_types;
+#[cfg(not(target_family = "wasm"))]
+mod picture;
 mod pipelines;
 mod platform;
 mod resources;
@@ -490,6 +492,37 @@ mod tests {
             center,
             [128, 0, 0, 255],
             "must match the retired Metal renderer's mixed primitive baseline"
+        );
+        Ok(())
+    }
+
+    #[cfg(all(feature = "test-support", not(target_family = "wasm")))]
+    #[test]
+    fn a_picture_is_the_corner_of_what_is_drawn() -> anyhow::Result<()> {
+        let context = WgpuContext::new_headless(None)?;
+        let size = gpui::size(DevicePixels(200), DevicePixels(100));
+        let mut renderer = WgpuRenderer::new_headless(&context, size)?;
+        let all = test_bounds(0., 0., 200., 100.);
+        let mut scene = Scene::default();
+        scene.insert_primitive(test_quad(all, all, gpui::hsla(0., 1., 0.5, 1.)));
+        scene.insert_primitive(test_quad(
+            test_bounds(60., 0., 40., 100.),
+            all,
+            gpui::hsla(2. / 3., 1., 0.5, 1.),
+        ));
+        scene.finish();
+        let whole = renderer.render_to_image(&scene)?;
+        let corner =
+            renderer.render_picture(&scene, gpui::size(DevicePixels(70), DevicePixels(9)))?;
+        assert_eq!(corner.len(), 70 * 9 * 4);
+        for (ix, pixel) in corner.chunks_exact(4).enumerate() {
+            let (x, y) = (ix as u32 % 70, ix as u32 / 70);
+            assert_eq!(pixel, whole.get_pixel(x, y).0, "{x}, {y}");
+        }
+        assert!(
+            renderer
+                .render_picture(&scene, gpui::size(DevicePixels(201), DevicePixels(9)))
+                .is_err()
         );
         Ok(())
     }

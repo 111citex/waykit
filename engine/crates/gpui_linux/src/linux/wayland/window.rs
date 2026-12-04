@@ -2176,6 +2176,10 @@ impl PlatformWindow for WaylandWindow {
         self.0.callbacks.borrow_mut().button_layout_changed = Some(callback);
     }
 
+    fn render_picture(&self, scene: &Scene, size: Size<DevicePixels>) -> anyhow::Result<Vec<u8>> {
+        self.borrow().renderer.render_picture(scene, size)
+    }
+
     fn draw(&self, scene: &Scene) {
         let mut state = self.borrow_mut();
 

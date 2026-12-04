@@ -124,11 +124,16 @@ waykit was fully designed by me, Mohamed A. Every goal and every optimization wa
 by AI. It builds on [gpui-ce](https://github.com/gpui-ce/gpui-ce), and its authors deserve the
 credit for that foundation.
 
+Rebuilding only the parts of an application that changed, which is in progress, follows the design
+of the Retained Mode in [gpui-fast](https://github.com/longbridge/gpui-fast). That is the only part
+of waykit taken from gpui-fast. waykit's other optimizations were developed separately from it.
+
 ## License
 
 waykit will be released under the GNU Lesser General Public License, version 3 or later, with an
 attribution notice requiring that credit to **Mohamed A.** and a link to
 [this repository](https://github.com/111citex/waykit) be preserved.
 
-The engine is a modified version of gpui-ce, and remains under the Apache License, version 2.0. The
-Onest font is included under the SIL Open Font License, version 1.1.
+The engine is a modified version of gpui-ce, and remains under the Apache License, version 2.0.
+Code adapted from gpui-fast is under the same license, and keeps gpui-fast's notices. The Onest
+font is included under the SIL Open Font License, version 1.1.

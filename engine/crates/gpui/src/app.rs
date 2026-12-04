@@ -932,6 +932,8 @@ pub struct App {
     pub(crate) window_update_stack: Vec<WindowId>,
     pub(crate) mode: GpuiMode,
     pub(crate) cursor_hide_mode: CursorHideMode,
+    pub(crate) zoom: f32,
+    pub(crate) pixel_mode: crate::PixelMode,
     pub(crate) reduce_motion: bool,
     /// Origin of the shared clock that phase-locks synced repeating animations.
     pub(crate) synced_animation_epoch: Instant,
@@ -1039,6 +1041,8 @@ impl App {
                 quit_mode: QuitMode::default(),
                 quitting: false,
                 cursor_hide_mode: CursorHideMode::default(),
+                zoom: 1.,
+                pixel_mode: crate::PixelMode::default(),
                 reduce_motion: false,
                 synced_animation_epoch,
                 accessibility_force_disabled: false,
@@ -1249,6 +1253,47 @@ impl App {
     /// See [`App::set_cursor_hide_mode`].
     pub fn is_cursor_visible(&self) -> bool {
         self.platform.is_cursor_visible()
+    }
+
+    /// Makes everything in every window bigger or smaller, like zooming a web page, and stays
+    /// sharp: 1.25 is 25% bigger. Windows opened later are zoomed too. It's multiplied with
+    /// the desktop's own scale in [`crate::PixelMode::Logical`]. See [`Window::set_zoom`] for one
+    /// window.
+    pub fn set_zoom(&mut self, zoom: f32) {
+        self.zoom = crate::window::clamp_zoom(zoom);
+        let zoom = self.zoom;
+        // Afterwards, since the window that asked may be busy now, such as with a click.
+        self.defer(move |cx| {
+            for window in cx.windows() {
+                window
+                    .update(cx, |_, window, cx| window.set_zoom(zoom, cx))
+                    .ok();
+            }
+        });
+    }
+
+    /// How much every window is zoomed. 1 is not at all.
+    pub fn zoom(&self) -> f32 {
+        self.zoom
+    }
+
+    /// Whether every window's pixels follow the desktop's scale, or are the screen's own. Windows
+    /// opened later follow it too. See [`Window::set_pixel_mode`] for one window.
+    pub fn set_pixel_mode(&mut self, mode: crate::PixelMode) {
+        self.pixel_mode = mode;
+        // Afterwards, since the window that asked may be busy now, such as with a click.
+        self.defer(move |cx| {
+            for window in cx.windows() {
+                window
+                    .update(cx, |_, window, cx| window.set_pixel_mode(mode, cx))
+                    .ok();
+            }
+        });
+    }
+
+    /// How every window's pixels relate to the screen's.
+    pub fn pixel_mode(&self) -> crate::PixelMode {
+        self.pixel_mode
     }
 
     /// Hides the pointer until the mouse moves, such as over a video that's playing.

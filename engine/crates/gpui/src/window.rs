@@ -1431,6 +1431,10 @@ pub struct Window {
     modifiers: Modifiers,
     capslock: Capslock,
     scale_factor: f32,
+    /// The desktop's scale for this window, before zoom and pixel mode.
+    system_scale: f32,
+    zoom: f32,
+    pixel_mode: PixelMode,
     pub(crate) bounds_observers: SubscriberSet<(), AnyObserver>,
     appearance: WindowAppearance,
     pub(crate) appearance_observers: SubscriberSet<(), AnyObserver>,
@@ -1701,7 +1705,13 @@ impl Window {
         let modifiers = platform_window.modifiers();
         let capslock = platform_window.capslock();
         let content_size = platform_window.content_size();
-        let scale_factor = platform_window.scale_factor();
+        let system_scale = platform_window.scale_factor();
+        let (zoom, pixel_mode) = (cx.zoom, cx.pixel_mode);
+        let scale_factor = pixel_mode.scale(system_scale, zoom);
+        // From the desktop's pixels to the window's.
+        let from_system = system_scale / scale_factor;
+        let content_size = content_size.map(|length| length * from_system);
+        let mouse_position = mouse_position.map(|length| length * from_system);
         let appearance = platform_window.appearance();
         let text_system = Arc::new(WindowTextSystem::new(cx.text_system().clone()));
         let invalidator = WindowInvalidator::new(handle.window_id());
@@ -2223,6 +2233,9 @@ impl Window {
             modifiers,
             capslock,
             scale_factor,
+            system_scale,
+            zoom,
+            pixel_mode,
             bounds_observers: SubscriberSet::new(),
             appearance,
             appearance_observers: SubscriberSet::new(),
@@ -2285,6 +2298,32 @@ impl Window {
 pub struct DispatchEventResult {
     pub propagate: bool,
     pub default_prevented: bool,
+}
+
+/// How a window's pixels relate to the screen's.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum PixelMode {
+    /// Follows the desktop's scale, so things look the same size on every screen: on a screen
+    /// scaled to 150%, 100 px take 150 of the screen's pixels.
+    #[default]
+    Logical,
+    /// 1 px is one of the screen's pixels, whatever the desktop's scale. For pixel-exact work.
+    Physical,
+}
+
+impl PixelMode {
+    /// How many of the screen's pixels one of the window's takes.
+    pub(crate) fn scale(self, system_scale: f32, zoom: f32) -> f32 {
+        match self {
+            Self::Logical => system_scale * zoom,
+            Self::Physical => zoom,
+        }
+    }
+}
+
+/// The least and most a window can be zoomed.
+pub(crate) fn clamp_zoom(zoom: f32) -> f32 {
+    if zoom.is_finite() { zoom.clamp(0.25, 5.) } else { 1. }
 }
 
 /// Indicates which region of the window is visible. Content falling outside of this mask will not be
@@ -2736,7 +2775,7 @@ impl Window {
     /// surface be moved out of others' exclusive zones, and -1 ignores reserved
     /// space and may extend under other surfaces. (Wayland layer-shell windows only)
     pub fn set_exclusive_zone(&self, zone: Pixels) {
-        self.platform_window.set_exclusive_zone(zone);
+        self.platform_window.set_exclusive_zone(self.to_system(zone));
     }
 
     /// Set which anchored edge a layer-shell surface's exclusive zone applies to.
@@ -2762,7 +2801,13 @@ impl Window {
     /// - `Some(&[])` is an empty region, so the window receives no pointer or touch input.
     /// - `None` resets the region to the default, so the whole window receives input again.
     pub fn set_input_region(&self, region: Option<&[Bounds<Pixels>]>) {
-        self.platform_window.set_input_region(region);
+        let region: Option<Vec<Bounds<Pixels>>> = region.map(|region| {
+            region
+                .iter()
+                .map(|bounds| bounds.map(|length| self.to_system(length)))
+                .collect()
+        });
+        self.platform_window.set_input_region(region.as_deref());
     }
 
     /// Return the `WindowBounds` to indicate that how a window should be opened
@@ -3035,10 +3080,18 @@ impl Window {
     /// the platform window, then notifies observers. Normally called automatically
     /// by the platform's resize callback, but exposed publicly for test infrastructure.
     pub fn bounds_changed(&mut self, cx: &mut App) {
-        self.scale_factor = self.platform_window.scale_factor();
-        self.viewport_size = self.platform_window.content_size();
+        self.system_scale = self.platform_window.scale_factor();
+        self.scale_factor = self.pixel_mode.scale(self.system_scale, self.zoom);
+        let from_system = self.from_system();
+        self.viewport_size = self
+            .platform_window
+            .content_size()
+            .map(|length| length * from_system);
         self.display_id = self.platform_window.display().map(|display| display.id());
-        self.mouse_position = self.platform_window.mouse_position();
+        self.mouse_position = self
+            .platform_window
+            .mouse_position()
+            .map(|length| length * from_system);
 
         self.refresh();
 
@@ -3084,6 +3137,7 @@ impl Window {
 
     /// Set the content size of the window.
     pub fn resize(&mut self, size: Size<Pixels>) {
+        let size = size.map(|length| self.to_system(length));
         self.platform_window.resize(size);
     }
 
@@ -3150,6 +3204,7 @@ impl Window {
 
     /// Opens the native title bar context menu, useful when implementing client side decorations (Wayland and X11)
     pub fn show_window_menu(&self, position: Point<Pixels>) {
+        let position = position.map(|length| self.to_system(length));
         self.platform_window.show_window_menu(position)
     }
 
@@ -3164,7 +3219,7 @@ impl Window {
     /// When using client side decorations, set this to the width of the invisible decorations (Wayland and X11)
     pub fn set_client_inset(&mut self, inset: Pixels) {
         self.client_inset = Some(inset);
-        self.platform_window.set_client_inset(inset);
+        self.platform_window.set_client_inset(self.to_system(inset));
     }
 
     /// Returns the client_inset value by [`Self::set_client_inset`].
@@ -3244,17 +3299,58 @@ impl Window {
         self.platform_window.show_character_palette();
     }
 
-    /// The scale factor of the display associated with the window. For example, it could
-    /// return 2.0 for a "retina" display, indicating that each logical pixel should actually
-    /// be rendered as two pixels on screen.
+    /// How many of the screen's pixels each of the window's pixels takes. For example, it
+    /// could return 2.0 for a "retina" display, indicating that each logical pixel should
+    /// actually be rendered as two pixels on screen. Zoom and [`PixelMode`] are included.
     pub fn scale_factor(&self) -> f32 {
         self.scale_factor
+    }
+
+    /// How many of the window's pixels one of the desktop's pixels is. 1 unless the window is
+    /// zoomed or in [`PixelMode::Physical`].
+    pub(crate) fn from_system(&self) -> f32 {
+        self.system_scale / self.scale_factor
+    }
+
+    /// From the window's pixels to the desktop's, for what's handed to the system.
+    pub(crate) fn to_system(&self, length: Pixels) -> Pixels {
+        length / self.from_system()
+    }
+
+    /// Makes everything in this window bigger or smaller, like zooming a web page, and stays
+    /// sharp: 1.25 is 25% bigger. See [`App::set_zoom`] for every window.
+    pub fn set_zoom(&mut self, zoom: f32, cx: &mut App) {
+        let zoom = clamp_zoom(zoom);
+        if zoom != self.zoom {
+            self.zoom = zoom;
+            self.bounds_changed(cx);
+        }
+    }
+
+    /// How much this window is zoomed. 1 is not at all.
+    pub fn zoom(&self) -> f32 {
+        self.zoom
+    }
+
+    /// Whether this window's pixels follow the desktop's scale, or are the screen's own. See
+    /// [`App::set_pixel_mode`] for every window.
+    pub fn set_pixel_mode(&mut self, mode: PixelMode, cx: &mut App) {
+        if mode != self.pixel_mode {
+            self.pixel_mode = mode;
+            self.bounds_changed(cx);
+        }
+    }
+
+    /// How this window's pixels relate to the screen's.
+    pub fn pixel_mode(&self) -> PixelMode {
+        self.pixel_mode
     }
 
     /// Overrides the display scale factor for tests.
     #[cfg(any(test, feature = "test-support"))]
     pub fn set_scale_factor(&mut self, scale_factor: f32) {
         self.scale_factor = scale_factor;
+        self.system_scale = scale_factor;
         self.refresh();
     }
 
@@ -6610,6 +6706,13 @@ impl Window {
     /// Dispatch a mouse, keyboard, or touch event on the window.
     #[profiling::function]
     pub fn dispatch_event(&mut self, event: PlatformInput, cx: &mut App) -> DispatchEventResult {
+        // Positions come in the desktop's pixels.
+        let from_system = self.from_system();
+        let event = if from_system == 1. {
+            event
+        } else {
+            event.rescaled(from_system)
+        };
         #[cfg(feature = "profiler")]
         self.window_profiler.begin_input(event.kind_name());
         // The wheel only needs a list's own bounds, and rows don't react to a pointer passing over
@@ -7608,6 +7711,7 @@ impl Window {
         self.on_next_frame(|window, cx| {
             if let Some(mut input_handler) = window.platform_window.take_input_handler() {
                 if let Some(bounds) = input_handler.selected_bounds(window, cx) {
+                    let bounds = bounds.map(|length| window.to_system(length));
                     window.platform_window.update_ime_position(bounds);
                 }
                 window.platform_window.set_input_handler(input_handler);
@@ -8877,6 +8981,8 @@ pub fn outline(
 
 #[cfg(test)]
 mod pointer_tests;
+#[cfg(test)]
+mod zoom_tests;
 
 #[cfg(test)]
 mod tests {

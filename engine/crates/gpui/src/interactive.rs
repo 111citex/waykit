@@ -795,6 +795,76 @@ impl InputEvent for FileDropEvent {
 }
 impl MouseEvent for FileDropEvent {}
 
+impl PlatformInput {
+    /// The same event, with its positions and distances multiplied by `ratio`: from the
+    /// system's pixels to the window's, when the window is zoomed or in physical pixels.
+    pub(crate) fn rescaled(self, ratio: f32) -> Self {
+        let point = |point: Point<Pixels>| point.map(|length| length * ratio);
+        match self {
+            Self::MouseDown(mut event) => {
+                event.position = point(event.position);
+                Self::MouseDown(event)
+            }
+            Self::MouseUp(mut event) => {
+                event.position = point(event.position);
+                Self::MouseUp(event)
+            }
+            Self::MousePressure(mut event) => {
+                event.position = point(event.position);
+                Self::MousePressure(event)
+            }
+            Self::MouseMove(mut event) => {
+                event.position = point(event.position);
+                Self::MouseMove(event)
+            }
+            Self::MouseExited(mut event) => {
+                event.position = point(event.position);
+                Self::MouseExited(event)
+            }
+            Self::ScrollWheel(mut event) => {
+                event.position = point(event.position);
+                if let ScrollDelta::Pixels(delta) = &mut event.delta {
+                    *delta = point(*delta);
+                }
+                Self::ScrollWheel(event)
+            }
+            Self::Pinch(mut event) => {
+                event.position = point(event.position);
+                Self::Pinch(event)
+            }
+            Self::LongPress(mut event) => {
+                event.start_position = point(event.start_position);
+                event.position = point(event.position);
+                Self::LongPress(event)
+            }
+            Self::TouchDrag(mut event) => {
+                event.start_position = point(event.start_position);
+                event.position = point(event.position);
+                Self::TouchDrag(event)
+            }
+            Self::Touch(mut event) => {
+                event.position = point(event.position);
+                event.predicted_position = event.predicted_position.map(point);
+                Self::Touch(event)
+            }
+            Self::FileDrop(event) => Self::FileDrop(match event {
+                FileDropEvent::Entered { position, paths } => FileDropEvent::Entered {
+                    position: point(position),
+                    paths,
+                },
+                FileDropEvent::Pending { position } => FileDropEvent::Pending {
+                    position: point(position),
+                },
+                FileDropEvent::Submit { position } => FileDropEvent::Submit {
+                    position: point(position),
+                },
+                other => other,
+            }),
+            other => other,
+        }
+    }
+}
+
 /// An enum corresponding to all kinds of platform input events.
 #[derive(Clone, Debug)]
 pub enum PlatformInput {

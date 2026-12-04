@@ -12,7 +12,7 @@ default, and fit in with the rest of the desktop. It is built on
 
 > [!WARNING]
 > waykit is in early development. The rendering work described below is functional, but the
-> component library has not been started and nothing has been released.
+> component library has only just been started and nothing has been released.
 
 ## Contents
 
@@ -29,8 +29,8 @@ default, and fit in with the rest of the desktop. It is built on
 
 - **Responsive.** Render at the display's native refresh rate, including while resizing and
   scrolling.
-- **Refined.** Continuous corners, backdrop blur, and components designed to Apple's Human
-  Interface Guidelines.
+- **Refined.** Continuous corners, backdrop blur, and components that follow Apple's Human
+  Interface Guidelines as closely as possible. See [Design](#design).
 - **Customizable.** Every behavior can be configured or disabled.
 - **Integrated.** Adopt the user's GTK or Qt color scheme, without adopting their widgets.
 - **International.** Treat right-to-left and mixed-direction text as a primary use case.
@@ -47,10 +47,13 @@ default, and fit in with the rest of the desktop. It is built on
 | | Lists with rows of varying height | Working |
 | | List rows reused while scrolling | Working |
 | Text | Selection across elements, including mixed-direction text | Working |
+| | [Onest](https://fonts.google.com/specimen/Onest) as the default font (`onest-font` feature, on by default) | Working |
 | Data transfer | Clipboard: text, images, and files | Working |
 | | Drag and drop: files in and out | Working |
-| Components | Buttons, menus, tables, date pickers | Planned |
-| Theming | Meteorite Gray, Black, and White | Planned |
+| Components | Buttons | In progress |
+| | Menus, tables, date pickers | Planned |
+| Theming | Meteorite Gray, Black, and White, switchable while running | Working |
+| | Following GTK and Qt colors | Planned |
 | Media | Video playback | Planned |
 
 ## Example
@@ -59,7 +62,7 @@ The engine is part of waykit, so one dependency provides both:
 
 ```rust
 use waykit::{div, prelude::*};       // the engine
-use waykit::components::Button;      // waykit's own components (planned)
+use waykit::components::Button;      // waykit's own components
 
 div()
     .id("messages")
@@ -84,9 +87,9 @@ long as they do in gpui-ce.
 
 ## Roadmap
 
-1. Themes and GTK/Qt color scheme integration
-2. Component library
-3. Video playback, using [alhazen](https://github.com/alhazen-rs/alhazen-core)
+1. Drag labels and GTK/Qt color scheme integration
+2. Video playback, using [alhazen](https://github.com/alhazen-rs/alhazen-core)
+3. Component library
 4. A single example application demonstrating every feature
 
 Two applications are planned on top of waykit: **Wayplorer**, a file explorer and file picker,
@@ -99,6 +102,13 @@ tested. X11 is not supported.
 
 ## Design
 
+waykit follows Apple's [Human Interface Guidelines](https://developer.apple.com/design/human-interface-guidelines)
+as closely as possible: colors, text sizes, spacing, and continuous corners. Where Apple does not
+publish a value, waykit chooses its own, and where a guideline does not fit Wayland or makes text
+harder to read, waykit departs from it. Current departures include the dark themes' accent and the
+destructive button's colors. Button heights have not been checked against macOS yet. waykit is not
+affiliated with or endorsed by Apple.
+
 waykit was fully designed by me, Mohamed A. Every goal and every optimization was set by me, not
 by AI. It builds on [gpui-ce](https://github.com/gpui-ce/gpui-ce), and its authors deserve the
 credit for that foundation.
@@ -109,4 +119,5 @@ waykit will be released under the GNU Lesser General Public License, version 3 o
 attribution notice requiring that credit to **Mohamed A.** and a link to
 [this repository](https://github.com/111citex/waykit) be preserved.
 
-The engine is a modified version of gpui-ce, and remains under the Apache License, version 2.0.
+The engine is a modified version of gpui-ce, and remains under the Apache License, version 2.0. The
+Onest font is included under the SIL Open Font License, version 1.1.

@@ -1,22 +1,38 @@
-//! Plays a video, and says how well it goes. Give it a file's path or a URL.
+//! Plays a video with controls, and says how well it goes. Give it a file's path or a URL.
 
 use std::time::{Duration, Instant};
 use waykit::{
     ActiveTheme as _, App, Bounds, Context, Entity, IntoElement, Render, Window, WindowBounds,
-    WindowOptions, application, div,
+    WindowOptions, application,
+    components::{Button, ButtonStyle, Surface},
+    div,
     prelude::*,
     px, size, theme_window,
-    video::{VideoPlayer, video},
+    video::{ControlsLook, QualityChosen, VideoControls, VideoPlayer},
 };
 
 struct Page {
-    player: Entity<VideoPlayer>,
+    controls: Entity<VideoControls>,
 }
 
 impl Render for Page {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         theme_window(window, cx);
         let theme = cx.theme();
+        let look = self.controls.read(cx).look();
+        let look_button = |id: &'static str, label: &'static str, this_look: ControlsLook| {
+            let controls = self.controls.clone();
+            Button::new(id, label)
+                .style(if look == this_look {
+                    ButtonStyle::Prominent
+                } else {
+                    ButtonStyle::Standard
+                })
+                .surface(Surface::Glass)
+                .on_click(move |_, _, cx| {
+                    controls.update(cx, |controls, cx| controls.set_look(this_look, cx))
+                })
+        };
         div()
             .size_full()
             .flex()
@@ -28,24 +44,21 @@ impl Render for Page {
             .text_size(px(13.))
             .child(
                 div()
-                    .id("video")
                     .flex_1()
                     .min_h_0()
-                    .child(
-                        video(&self.player)
-                            .size_full()
-                            .rounded(px(20.))
-                            .rounded_smoothing(1.),
-                    )
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.player.update(cx, |player, cx| {
-                            if player.is_playing() {
-                                player.pause(cx)
-                            } else {
-                                player.play(cx)
-                            }
-                        })
-                    })),
+                    .rounded(px(20.))
+                    .rounded_smoothing(1.)
+                    .overflow_hidden()
+                    .child(self.controls.clone()),
+            )
+            .child(
+                div()
+                    .flex()
+                    .gap_2()
+                    .items_center()
+                    .child("Look out of fullscreen:")
+                    .child(look_button("compact", "Compact", ControlsLook::Compact))
+                    .child(look_button("cinema", "Cinema", ControlsLook::Cinema)),
             )
             .child(
                 div()
@@ -114,7 +127,26 @@ fn main() {
                 window_bounds: Some(WindowBounds::Windowed(bounds)),
                 ..Default::default()
             },
-            |_, cx| cx.new(|_| Page { player }),
+            |_, cx| {
+                cx.new(|cx| {
+                    let controls = cx.new(|cx| {
+                        let mut controls = VideoControls::new(player, cx);
+                        controls.set_title(Some("A test video"), cx);
+                        controls.set_description(
+                            Some("Plays from your computer. Hover the bar to see pictures."),
+                            cx,
+                        );
+                        // Only shows the menu: this example plays one file whatever is picked.
+                        controls.set_qualities(["2160p", "1440p", "1080p", "720p"], None, cx);
+                        controls
+                    });
+                    cx.subscribe(&controls, |_, _, chosen: &QualityChosen, _| {
+                        println!("Quality picked: {:?}", chosen.0);
+                    })
+                    .detach();
+                    Page { controls }
+                })
+            },
         )
         .expect("a window could not be opened");
     });

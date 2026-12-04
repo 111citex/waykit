@@ -1,5 +1,12 @@
 //! Plays video and sound, with [alhazen](https://github.com/alhazen-rs/alhazen-core).
 
+mod controls;
+mod icons;
+mod previews;
+
+pub use controls::{ControlsLook, QualityChosen, VideoControls};
+use previews::Previews;
+
 use alhazen_core::{Player, PlayerConfig, Source, VideoFrame};
 pub use alhazen_core::{PlayerEvent, PlayerState};
 use gpui::{
@@ -39,6 +46,10 @@ pub struct VideoPlayer {
     speed: f64,
     /// What shows it, to be drawn again for the next frame.
     views: HashSet<EntityId>,
+    source: String,
+    /// Names the texture of the hover pictures.
+    preview_id: u64,
+    previews: Option<Previews>,
     _open: Task<()>,
     _watch: Option<Task<()>>,
 }
@@ -49,9 +60,15 @@ impl VideoPlayer {
     /// Opens a file's path or a URL, without blocking.
     pub fn new(source: impl Into<String>, cx: &mut Context<Self>) -> Self {
         static NEXT_ID: AtomicU64 = AtomicU64::new(0);
-        let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
-        cx.on_release(move |_, cx| cx.drop_video(id, None)).detach();
+        let id = NEXT_ID.fetch_add(2, Ordering::Relaxed);
+        let preview_id = id + 1;
+        cx.on_release(move |_, cx| {
+            cx.drop_video(id, None);
+            cx.drop_video(preview_id, None);
+        })
+        .detach();
         let source = source.into();
+        let opened_source = source.clone();
         let open = cx.spawn(async move |this, cx| {
             let opened = cx
                 .background_executor()
@@ -60,7 +77,7 @@ impl VideoPlayer {
                         prefer_hardware: true,
                         ..PlayerConfig::default()
                     };
-                    Player::open(Source::parse(&source)?, config).map(Arc::new)
+                    Player::open(Source::parse(&opened_source)?, config).map(Arc::new)
                 })
                 .await;
             let player = match opened {
@@ -124,6 +141,9 @@ impl VideoPlayer {
             muted: false,
             speed: 1.,
             views: HashSet::new(),
+            source,
+            preview_id,
+            previews: None,
             _open: open,
             _watch: None,
         }
@@ -180,6 +200,40 @@ impl VideoPlayer {
             player.set_speed(speed);
         }
         cx.notify();
+    }
+
+    /// Starts making small pictures of moments along the video in the background, for hovering
+    /// a playback bar. [`VideoControls`] does this itself.
+    pub fn make_previews(&mut self) {
+        if self.previews.is_none() {
+            self.previews = Some(Previews::start(self.source.clone()));
+        }
+    }
+
+    /// The picture made nearest to `at`, and which one it is, once [`Self::make_previews`] was
+    /// called. Asks for it to be made next if it isn't yet.
+    pub(crate) fn preview(&self, at: Duration) -> Option<(usize, VideoFrame)> {
+        self.previews.as_ref()?.at(at)
+    }
+
+    /// How loud it is, from 0 to 1.
+    pub fn volume(&self) -> f32 {
+        self.volume
+    }
+
+    /// Whether it's silent.
+    pub fn is_muted(&self) -> bool {
+        self.muted
+    }
+
+    /// How fast it plays.
+    pub fn speed(&self) -> f64 {
+        self.speed
+    }
+
+    /// Whether it was asked to play, even if it's still loading.
+    pub fn wants_to_play(&self) -> bool {
+        self.plays && !matches!(self.state, PlayerState::Ended | PlayerState::Error(_))
     }
 
     /// What it's doing.

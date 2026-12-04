@@ -1,3 +1,4 @@
+use super::Surface;
 use crate::theme::ActiveTheme as _;
 use gpui::{
     App, ClickEvent, ElementId, FontWeight, IntoElement, RenderOnce, SharedString, Window, div,
@@ -62,6 +63,7 @@ pub struct Button {
     label: SharedString,
     style: ButtonStyle,
     size: ButtonSize,
+    surface: Surface,
     disabled: bool,
     on_click: Option<OnClick>,
 }
@@ -74,6 +76,7 @@ impl Button {
             label: label.into(),
             style: ButtonStyle::default(),
             size: ButtonSize::default(),
+            surface: Surface::default(),
             disabled: false,
             on_click: None,
         }
@@ -88,6 +91,13 @@ impl Button {
     /// Sets how big it is.
     pub fn size(mut self, size: ButtonSize) -> Self {
         self.size = size;
+        self
+    }
+
+    /// Sets whether a standard button is solid or glass. Solid unless told otherwise. Prominent
+    /// and destructive buttons are always solid, in their color.
+    pub fn surface(mut self, surface: Surface) -> Self {
+        self.surface = surface;
         self
     }
 
@@ -138,6 +148,8 @@ impl RenderOnce for Button {
                 theme.on_destructive,
             ),
         };
+        let glass = self.style == ButtonStyle::Standard && self.surface == Surface::Glass;
+        let surface = if glass { theme.glass } else { surface };
         let (height, padding, text, line) = self.size.metrics();
         div()
             .id(self.id)
@@ -149,6 +161,7 @@ impl RenderOnce for Button {
             .px(px(padding))
             .rounded_full()
             .bg(surface)
+            .when(glass, |this| this.backdrop_blur(px(20.)))
             .text_size(px(text))
             .line_height(px(line))
             .font_weight(if self.style == ButtonStyle::Prominent {

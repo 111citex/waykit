@@ -1,6 +1,6 @@
 use criterion::{BatchSize, Criterion, black_box, criterion_group, criterion_main};
 use gpui::{
-    Bounds, ContentMask, Corners, DevicePixels, PlatformHeadlessRenderer, Point, Quad,
+    Bounds, ContentMask, Corners, DevicePixels, PlatformHeadlessRenderer, Point, Quad, RoundedClip,
     ScaledPixels, Scene, ShaderBool, Size, Underline, solid_background, white,
 };
 use gpui_ce_wgpu::WgpuHeadlessRenderer;
@@ -21,6 +21,39 @@ fn smoothed_quad_scene(count: usize, corner_radii: Corners<ScaledPixels>) -> Sce
     for quad in &mut scene.quads {
         quad.corner_radii = corner_radii;
         quad.corner_smoothing = 1.0;
+    }
+    scene.finish();
+    scene
+}
+
+/// Every quad sits in one or two big round boxes that cut it, the worst case for cutting.
+fn clipped_quad_scene(count: usize, clip_count: usize) -> Scene {
+    let mut scene = unplanned_quad_scene(count);
+    let clip = |inset: f32| RoundedClip {
+        bounds: Bounds {
+            origin: Point {
+                x: ScaledPixels(inset),
+                y: ScaledPixels(inset),
+            },
+            size: Size {
+                width: ScaledPixels(1280.0 - 2. * inset),
+                height: ScaledPixels(720.0 - 2. * inset),
+            },
+        },
+        corner_radii: Corners::all(ScaledPixels(24.0)),
+        corner_smoothing: 0.6,
+        padding: [0; 3],
+    };
+    for quad in &mut scene.quads {
+        for (index, slot) in quad
+            .content_mask
+            .clips
+            .iter_mut()
+            .take(clip_count)
+            .enumerate()
+        {
+            *slot = clip(index as f32 * 8.);
+        }
     }
     scene.finish();
     scene
@@ -119,6 +152,8 @@ fn bench_renderer(criterion: &mut Criterion) {
         },
     );
     let alternating_corner_modes = alternating_corner_modes_scene(512);
+    let one_clip = clipped_quad_scene(512, 1);
+    let two_clips = clipped_quad_scene(512, 2);
     let mut mixed_batches = unplanned_mixed_scene(512);
     mixed_batches.finish();
 
@@ -149,6 +184,20 @@ fn bench_renderer(criterion: &mut Criterion) {
             renderer
                 .render_scene_and_wait(&dense_quads, TARGET_SIZE)
                 .expect("dense quad render must succeed")
+        })
+    });
+    group.bench_function("512_quads_one_round_clip_wait", |bencher| {
+        bencher.iter(|| {
+            renderer
+                .render_scene_and_wait(&one_clip, TARGET_SIZE)
+                .expect("clipped quad render must succeed")
+        })
+    });
+    group.bench_function("512_quads_two_round_clips_wait", |bencher| {
+        bencher.iter(|| {
+            renderer
+                .render_scene_and_wait(&two_clips, TARGET_SIZE)
+                .expect("clipped quad render must succeed")
         })
     });
     group.bench_function("512_compact_smoothed_quads_wait", |bencher| {

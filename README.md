@@ -60,6 +60,7 @@ default, and fit in with the rest of the desktop. It is built on
 | | Steppers | Working |
 | | Alerts | Working |
 | | Toasts, in Apple's style (Apple has none of its own) | Working |
+| Tools | A performance inspector the app can turn on (frames, slowest views, memory, CPU, threads) | Working |
 | Keyboard | Shortcuts for a focused component, the whole app, or from other apps (`global-shortcuts` feature, on by default) | Working |
 | | Tables, date pickers | Planned |
 | Theming | Meteorite Gray, Black, and White, switchable while running | Working |
@@ -98,8 +99,8 @@ long as they do in gpui-ce.
 
 ## Roadmap
 
-1. Component library
-2. A performance inspector
+1. Rebuilding only the parts of an application that changed, automatically
+2. Component library
 3. A single example application demonstrating every feature
 
 Two applications are planned on top of waykit: **Wayplorer**, a file explorer and file picker,

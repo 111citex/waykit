@@ -1,10 +1,11 @@
-//! Sliders: free ones, ones with tick marks, ones that stop only on their ticks, every size, and
+//! Sliders and steppers. Sliders: free ones, ones with tick marks, ones that stop only on their ticks, every size, and
 //! a disabled one. Click one and use the arrow keys, Page Up and Down, Home and End too.
+//! Steppers: hold a button to keep counting.
 
 use waykit::{
     ActiveTheme as _, App, Bounds, Context, IntoElement, Render, SharedString, Window,
     WindowBounds, WindowOptions, application,
-    components::{Slider, SliderSize},
+    components::{Slider, SliderSize, Stepper, StepperLook},
     div,
     prelude::*,
     px, size, theme_window,
@@ -12,6 +13,7 @@ use waykit::{
 
 struct Sliders {
     values: [f32; 6],
+    counts: [f64; 3],
 }
 
 impl Sliders {
@@ -43,6 +45,29 @@ impl Sliders {
                 });
                 slider.on_change(move |value, window, cx| changed(&value, window, cx))
             })
+    }
+}
+
+impl Sliders {
+    fn stepper(
+        &self,
+        index: usize,
+        label: &'static str,
+        stepper: Stepper,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let changed = cx.listener(move |this, value: &f64, _, cx| {
+            this.counts[index] = *value;
+            cx.notify();
+        });
+        div().flex().flex_col().gap_2().child(label).child(
+            div()
+                .flex()
+                .items_center()
+                .gap_3()
+                .child(stepper.on_change(move |value, window, cx| changed(&value, window, cx)))
+                .child(SharedString::from(format!("{}", self.counts[index]))),
+        )
     }
 }
 
@@ -102,12 +127,41 @@ impl Render for Sliders {
                 Slider::new("disabled", v[5]).disabled(true),
                 cx,
             ))
+            .child(
+                div()
+                    .flex()
+                    .gap(px(28.))
+                    .items_center()
+                    .child(self.stepper(
+                        0,
+                        "Arrows",
+                        Stepper::new("arrows", self.counts[0]).range(0., 10.),
+                        cx,
+                    ))
+                    .child(
+                        self.stepper(
+                            1,
+                            "Wide, steps of 0.25",
+                            Stepper::new("wide", self.counts[1])
+                                .range(0., 5.)
+                                .step(0.25)
+                                .look(StepperLook::Wide),
+                            cx,
+                        ),
+                    )
+                    .child(self.stepper(
+                        2,
+                        "Wraps around at 0 and 100",
+                        Stepper::new("wraps", self.counts[2]).wraps(true),
+                        cx,
+                    )),
+            )
     }
 }
 
 fn main() {
     application().run(|cx: &mut App| {
-        let bounds = Bounds::centered(None, size(px(560.), px(560.)), cx);
+        let bounds = Bounds::centered(None, size(px(560.), px(720.)), cx);
         cx.open_window(
             WindowOptions {
                 window_bounds: Some(WindowBounds::Windowed(bounds)),
@@ -116,6 +170,7 @@ fn main() {
             |_, cx| {
                 cx.new(|_| Sliders {
                     values: [0.4, 0.7, 3., 0.5, 0.3, 0.6],
+                    counts: [5., 1.5, 50.],
                 })
             },
         )

@@ -64,6 +64,7 @@ pub struct Button {
     style: ButtonStyle,
     size: ButtonSize,
     surface: Surface,
+    full_width: bool,
     disabled: bool,
     on_click: Option<OnClick>,
 }
@@ -77,6 +78,7 @@ impl Button {
             style: ButtonStyle::default(),
             size: ButtonSize::default(),
             surface: Surface::default(),
+            full_width: false,
             disabled: false,
             on_click: None,
         }
@@ -98,6 +100,12 @@ impl Button {
     /// and destructive buttons are always solid, in their color.
     pub fn surface(mut self, surface: Surface) -> Self {
         self.surface = surface;
+        self
+    }
+
+    /// Sets whether it stretches to fill the width it's given.
+    pub fn full_width(mut self, full_width: bool) -> Self {
+        self.full_width = full_width;
         self
     }
 
@@ -155,6 +163,7 @@ impl RenderOnce for Button {
             .id(self.id)
             .flex()
             .flex_none()
+            .when(self.full_width, |this| this.w_full())
             .items_center()
             .justify_center()
             .h(px(height))

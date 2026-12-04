@@ -89,7 +89,7 @@ pub struct LiveAdvance {
 pub(crate) struct ScrollLayerStart {
     pub(crate) id: ScrollLayerId,
     pub(crate) view: EntityId,
-    pub(crate) clip: Bounds<ScaledPixels>,
+    pub(crate) clip: ContentMask<ScaledPixels>,
     pub(crate) painted: Bounds<ScaledPixels>,
     pub(crate) live: Option<LiveLayer>,
 }
@@ -102,13 +102,13 @@ pub(crate) struct ScrollLayer {
     /// Whose render made this.
     pub(crate) view: EntityId,
     /// What's seen of it. Never moves.
-    pub(crate) clip: Bounds<ScaledPixels>,
+    pub(crate) clip: ContentMask<ScaledPixels>,
     /// What was painted, where it was then.
     pub(crate) painted: Bounds<ScaledPixels>,
     pub(crate) movable: bool,
     pub(crate) live: Option<LiveLayer>,
     /// How far it has moved since it was painted. The render thread's to set.
-    live_offset: ScaledPixels,
+    pub(crate) live_offset: ScaledPixels,
     content: LayerContent,
 }
 
@@ -146,13 +146,17 @@ fn move_into_view(
     bounds: &mut Bounds<ScaledPixels>,
     content_mask: &mut ContentMask<ScaledPixels>,
     offset: ScaledPixels,
-    clip: &Option<Bounds<ScaledPixels>>,
+    clip: &Option<ContentMask<ScaledPixels>>,
 ) -> bool {
     bounds.origin.y = bounds.origin.y + offset;
     // Without a clip of its own, what moves stays in the mask it was painted with.
     if let Some(clip) = clip {
         content_mask.bounds.origin.y = content_mask.bounds.origin.y + offset;
-        content_mask.bounds = content_mask.bounds.intersect(clip);
+        content_mask.bounds = content_mask.bounds.intersect(&clip.bounds);
+        for own in &mut content_mask.clips {
+            own.bounds.origin.y = own.bounds.origin.y + offset;
+        }
+        content_mask.add_clips(&clip.clips);
     }
     !bounds.intersect(&content_mask.bounds).is_empty()
 }
@@ -357,10 +361,13 @@ impl Scene {
         if let Some(clip) = content_mask_clip {
             match &mut primitive {
                 Primitive::BackdropFilter(filter) => {
-                    filter.content_mask.bounds = filter.content_mask.bounds.intersect(&clip);
+                    filter.content_mask.bounds = filter.content_mask.bounds.intersect(&clip.bounds);
+                    filter.content_mask.add_clips(&clip.clips);
                 }
                 Primitive::FilterBoundary(boundary) => {
-                    boundary.content_mask.bounds = boundary.content_mask.bounds.intersect(&clip);
+                    boundary.content_mask.bounds =
+                        boundary.content_mask.bounds.intersect(&clip.bounds);
+                    boundary.content_mask.add_clips(&clip.clips);
                 }
                 _ => {}
             }
@@ -462,10 +469,19 @@ impl Scene {
                     let mut primitive = primitive.clone();
                     primitive.move_by(delta);
                     let mask = primitive.content_mask_mut();
-                    if mask.bounds == old.bounds {
+                    if mask.bounds == old.bounds && mask.clips == old.clips {
                         *mask = *new;
                     } else {
                         mask.bounds = moved(&mask.bounds).intersect(&new.bounds);
+                        // What's around the row stays, and what's in it moves.
+                        for clip in &mut mask.clips {
+                            if old.clips.contains(clip) {
+                                *clip = Default::default();
+                            } else {
+                                clip.bounds = moved(&clip.bounds);
+                            }
+                        }
+                        mask.add_clips(&new.clips);
                     }
                     self.insert_primitive(primitive);
                 }
@@ -569,7 +585,10 @@ impl Scene {
         scene.begin_scroll_layer(ScrollLayerStart {
             id: ScrollLayerId::new(),
             view: EntityId::from(1),
-            clip: bounds(0., 100.),
+            clip: ContentMask {
+                bounds: bounds(0., 100.),
+                ..Default::default()
+            },
             painted: bounds(-500., 1100.),
             live: Some(LiveLayer::new(live.clone(), live.mark_painted())),
         });
@@ -590,8 +609,11 @@ impl Scene {
             let Some(live) = &layer.live else { continue };
             let tag = live.painted_at;
             // The moves that take the view to the edges of what's painted.
-            let lowest = tag - (layer.clip.top() - layer.painted.top()).0.floor() as i64;
-            let highest = tag + (layer.painted.bottom() - layer.clip.bottom()).0.floor() as i64;
+            let lowest = tag - (layer.clip.bounds.top() - layer.painted.top()).0.floor() as i64;
+            let highest = tag
+                + (layer.painted.bottom() - layer.clip.bounds.bottom())
+                    .0
+                    .floor() as i64;
             let step = live.live.advance(now, tag, lowest, highest);
             if layer.movable {
                 let moved = step.moved.clamp(lowest, highest) - tag;
@@ -1954,7 +1976,10 @@ mod tests {
         scene.begin_scroll_layer(ScrollLayerStart {
             id: ScrollLayerId::new(),
             view: EntityId::from(1),
-            clip,
+            clip: ContentMask {
+                bounds: clip,
+                ..Default::default()
+            },
             painted,
             live: None,
         });
@@ -2031,7 +2056,10 @@ mod tests {
         scene.begin_scroll_layer(ScrollLayerStart {
             id: ScrollLayerId::new(),
             view: EntityId::from(1),
-            clip: layer_bounds(0., 100.),
+            clip: ContentMask {
+                bounds: layer_bounds(0., 100.),
+                ..Default::default()
+            },
             painted: layer_bounds(0., 100.),
             live: None,
         });

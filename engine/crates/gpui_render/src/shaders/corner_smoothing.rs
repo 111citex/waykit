@@ -988,6 +988,48 @@ mod source {
         .signed_distance
         .distance
     }
+
+    /// How much of a pixel is inside of a round shape.
+    pub fn rounded_clip_coverage(clip: RoundedClip, point: Vec2f) -> f32 {
+        if Corners::is_zero(clip.corner_radii) {
+            return 1.0;
+        }
+        let half_size = Bounds::half_size(clip.bounds);
+        let from_edges = half_size - abs(point - Bounds::center(clip.bounds));
+        let radii = corner_values(clip.corner_radii);
+        let reach =
+            max(max(radii.x, radii.y), max(radii.z, radii.w)) * (1.0 + clip.corner_smoothing);
+        // The straight edges are cut by the mask's own bounds.
+        if from_edges.x > reach || from_edges.y > reach {
+            return 1.0;
+        }
+        if clip.corner_smoothing <= 0.0 {
+            return antialiased_coverage(rounded_rectangle_signed_distance(
+                point,
+                clip.bounds,
+                clip.corner_radii,
+            ));
+        }
+        antialiased_coverage(prepared_corner_signed_distance(
+            point,
+            clip.bounds,
+            clip.corner_radii,
+            clip.corner_smoothing,
+            prepare_corners(
+                clip.bounds.size,
+                clip.corner_radii,
+                clip.corner_smoothing,
+                true,
+            ),
+        ))
+    }
+
+    /// How much is seen through a mask at a pixel.
+    pub fn mask_alpha(content_mask: ContentMask, point: Vec2f) -> f32 {
+        ContentMask::alpha(content_mask, point)
+            * rounded_clip_coverage(content_mask.clip0, point)
+            * rounded_clip_coverage(content_mask.clip1, point)
+    }
 }
 
 pub use source::*;

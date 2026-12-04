@@ -608,8 +608,9 @@ impl Element for UniformList {
                         ..cmp::min(last_visible_element_ix, self.item_count);
 
                     // A layer is masked already, further out.
-                    let mask = (!window.in_scroll_layer())
-                        .then(|| style.scroll_mask(bounds, window.rem_size()));
+                    let mask = (!window.in_scroll_layer()).then(|| {
+                        style.scroll_mask(bounds, window.rem_size(), window.clip_to_corners)
+                    });
                     window.with_content_mask(mask, |window| {
                         let next = KeptRows::begin(item_count, window);
                         let last = global_id
@@ -1238,7 +1239,10 @@ mod test {
                         .child(
                             div()
                                 .id("inner")
+                                .absolute()
+                                .left_0()
                                 .size(px(10.))
+                                .rounded(px(4.))
                                 .overflow_hidden()
                                 .child(div().size(px(30.)).bg(gpui::rgb(ix as u32))),
                         )
@@ -1249,6 +1253,7 @@ mod test {
                         .smooth_scroll()
                         .w(px(300.))
                         .h(px(200.))
+                        .rounded(px(24.))
                         .into_any_element();
                 }
                 uniform_list("files", 500, move |range, _, _| {
@@ -1259,6 +1264,7 @@ mod test {
                 .track_scroll(&self.scroll)
                 .w(px(300.))
                 .h(px(200.))
+                .rounded(px(24.))
                 .into_any_element()
             }
         }
@@ -1314,8 +1320,15 @@ mod test {
                 scene.compose_scroll_layers();
                 let mut drawn: Vec<String> = Vec::new();
                 drawn.extend(scene.quads.iter().map(|quad| {
+                    let mut clips: Vec<_> = quad
+                        .content_mask
+                        .clips
+                        .iter()
+                        .map(|clip| format!("{clip:?}"))
+                        .collect();
+                    clips.sort();
                     format!(
-                        "quad {:?} {:?} {:?}",
+                        "quad {:?} {:?} {:?} {clips:?}",
                         quad.bounds.intersect(&quad.content_mask.bounds),
                         quad.bounds,
                         quad.background

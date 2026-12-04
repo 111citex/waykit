@@ -1454,6 +1454,15 @@ pub trait Styled: Sized {
         self
     }
 
+    /// Sets whether children are cut off at the round corners, so that nothing sticks out of them.
+    ///
+    /// With `None` it's as in the parent. To begin with, boxes that hide or scroll what overflows
+    /// cut at their corners, and others don't.
+    fn clip_to_corners(mut self, clip: impl Into<Option<bool>>) -> Self {
+        self.style().clip_to_corners = clip.into();
+        self
+    }
+
     /// Sets how smooth the rounded corners are, from `0.0` for circular corners to `1.0` for maximum smoothing.
     /// In debug builds, values outside this range trigger an assertion.
     fn rounded_smoothing(mut self, amount: f32) -> Self {

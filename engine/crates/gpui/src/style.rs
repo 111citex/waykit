@@ -379,6 +379,10 @@ pub struct Style {
     /// `0.0` produces circular corners. `1.0` applies maximum smoothing.
     pub corner_smoothing: Option<f32>,
 
+    /// Whether children are cut off at the round corners. If it's not set it's as in the parent,
+    /// and to begin with those of boxes that hide or scroll what overflows are.
+    pub clip_to_corners: Option<bool>,
+
     /// Box shadow of the element
     pub box_shadow: Vec<BoxShadow>,
 
@@ -941,13 +945,31 @@ impl Style {
         &self,
         bounds: Bounds<Pixels>,
         rem_size: Pixels,
+        inherited_clip: Option<bool>,
     ) -> Option<ContentMask<Pixels>> {
-        match self.overflow {
+        let clips = self.clip_to_corners.or(inherited_clip);
+        let overflow = if clips == Some(true) && self.rounds_corners(bounds, rem_size) {
+            // All of what's outside of the corners is cut off then.
+            Point {
+                x: match self.overflow.x {
+                    Overflow::Visible => Overflow::Hidden,
+                    overflow => overflow,
+                },
+                y: match self.overflow.y {
+                    Overflow::Visible => Overflow::Hidden,
+                    overflow => overflow,
+                },
+            }
+        } else {
+            self.overflow
+        };
+        match overflow {
             Point {
                 x: Overflow::Visible,
                 y: Overflow::Visible,
             } => None,
             _ => {
+                let outer = bounds;
                 let mut min = bounds.origin;
                 let mut max = bounds.bottom_right();
 
@@ -962,8 +984,8 @@ impl Style {
                 }
 
                 let bounds = match (
-                    self.overflow.x == Overflow::Visible,
-                    self.overflow.y == Overflow::Visible,
+                    overflow.x == Overflow::Visible,
+                    overflow.y == Overflow::Visible,
                 ) {
                     // x and y both visible
                     (true, true) => return None,
@@ -982,16 +1004,46 @@ impl Style {
                 };
 
                 let mut fade_out = self.overflow_fade.to_pixels(rem_size);
-                if self.overflow.x == Overflow::Visible {
+                if overflow.x == Overflow::Visible {
                     fade_out.left = Pixels::ZERO;
                     fade_out.right = Pixels::ZERO;
                 }
-                if self.overflow.y == Overflow::Visible {
+                if overflow.y == Overflow::Visible {
                     fade_out.top = Pixels::ZERO;
                     fade_out.bottom = Pixels::ZERO;
                 }
 
-                Some(ContentMask { bounds, fade_out })
+                let mut mask = ContentMask {
+                    bounds,
+                    fade_out,
+                    ..Default::default()
+                };
+                if clips != Some(false) {
+                    let mut corner_radii = self
+                        .corner_radii
+                        .to_pixels(rem_size)
+                        .clamp_radii_for_quad_size(outer.size);
+                    // Inside of the border.
+                    let [left, top] = [bounds.left() - outer.left(), bounds.top() - outer.top()];
+                    let [right, bottom] = [
+                        outer.right() - bounds.right(),
+                        outer.bottom() - bounds.bottom(),
+                    ];
+                    let inner = |radius: &mut Pixels, a: Pixels, b: Pixels| {
+                        *radius = (*radius - a.max(b)).max(Pixels::ZERO);
+                    };
+                    inner(&mut corner_radii.top_left, left, top);
+                    inner(&mut corner_radii.top_right, right, top);
+                    inner(&mut corner_radii.bottom_right, right, bottom);
+                    inner(&mut corner_radii.bottom_left, left, bottom);
+                    mask.add_clips(&[crate::RoundedClip {
+                        bounds,
+                        corner_radii,
+                        corner_smoothing: self.corner_smoothing.unwrap_or_default(),
+                        padding: [0; 3],
+                    }]);
+                }
+                Some(mask)
             }
         }
     }
@@ -1001,7 +1053,12 @@ impl Style {
     /// [`UniformList`](crate::UniformList): the vertical axis always clips,
     /// the horizontal axis clips according to `overflow.x`, and
     /// `overflow_fade` distances apply on each clipped axis.
-    pub fn scroll_mask(&self, bounds: Bounds<Pixels>, rem_size: Pixels) -> ContentMask<Pixels> {
+    pub fn scroll_mask(
+        &self,
+        bounds: Bounds<Pixels>,
+        rem_size: Pixels,
+        inherited_clip: Option<bool>,
+    ) -> ContentMask<Pixels> {
         let scroll_style = Style {
             overflow: Point {
                 x: self.overflow.x,
@@ -1010,11 +1067,22 @@ impl Style {
             border_color: self.border_color,
             border_widths: self.border_widths,
             overflow_fade: self.overflow_fade,
+            corner_radii: self.corner_radii.clone(),
+            corner_smoothing: self.corner_smoothing,
+            clip_to_corners: self.clip_to_corners,
             ..Style::default()
         };
         scroll_style
-            .overflow_mask(bounds, rem_size)
+            .overflow_mask(bounds, rem_size, inherited_clip)
             .expect("vertical scrolling always clips")
+    }
+
+    fn rounds_corners(&self, bounds: Bounds<Pixels>, rem_size: Pixels) -> bool {
+        let radii = self
+            .corner_radii
+            .to_pixels(rem_size)
+            .clamp_radii_for_quad_size(bounds.size);
+        radii != Corners::default()
     }
 
     /// Paints the background of an element styled with this style.
@@ -1205,6 +1273,7 @@ impl Default for Style {
             border_dashed_gap: crate::scene::DEFAULT_BORDER_DASHED_GAP,
             corner_radii: Corners::default(),
             corner_smoothing: None,
+            clip_to_corners: None,
             box_shadow: Default::default(),
             ring: Default::default(),
             inset_ring: Default::default(),

@@ -14,6 +14,8 @@ mod arena;
 mod asset_cache;
 mod assets;
 mod bounds_tree;
+#[cfg(test)]
+mod clip_to_corners_tests;
 mod color;
 /// The default colors used by GPUI.
 pub mod colors;

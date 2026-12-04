@@ -2141,7 +2141,7 @@ impl Element for List {
         state.reset = false;
 
         let style = self.base_style();
-        let content_mask = style.scroll_mask(bounds, window.rem_size());
+        let content_mask = style.scroll_mask(bounds, window.rem_size(), window.clip_to_corners);
         if !self.wants_smooth_scroll {
             state.smooth_scroll = None;
         } else if state.smooth_scroll.is_none() {
@@ -2307,7 +2307,7 @@ impl Element for List {
             .map(|smooth| (smooth.layer, smooth.overscan()));
         window.paint_scroll_content(
             layer,
-            Some(style.scroll_mask(bounds, window.rem_size())),
+            Some(style.scroll_mask(bounds, window.rem_size(), window.clip_to_corners)),
             |window| {
                 let kept_mask = self.state.0.borrow().kept_mask;
                 let mut rows = FxHashMap::default();

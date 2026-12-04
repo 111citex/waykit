@@ -3118,6 +3118,12 @@ impl From<usize> for DevicePixels {
 #[repr(transparent)]
 pub struct ScaledPixels(pub f32);
 
+impl From<ScaledPixels> for f32 {
+    fn from(pixels: ScaledPixels) -> Self {
+        pixels.0
+    }
+}
+
 impl ScaledPixels {
     /// Returns the raw `f32` value of this `ScaledPixels`.
     pub fn as_f32(self) -> f32 {

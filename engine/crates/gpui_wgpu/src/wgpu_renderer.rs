@@ -496,6 +496,66 @@ mod tests {
         Ok(())
     }
 
+    /// What's in a box is cut where the box itself ends.
+    #[cfg(all(feature = "test-support", not(target_family = "wasm")))]
+    #[test]
+    fn rounded_clips_cut_like_the_box_they_are_of() -> anyhow::Result<()> {
+        let context = WgpuContext::new_headless(None)?;
+        let size = gpui::size(DevicePixels(120), DevicePixels(80));
+        let all = test_bounds(0., 0., 120., 80.);
+        let shape = test_bounds(10., 10., 100., 60.);
+        let white = gpui::hsla(0., 0., 1., 1.);
+        let draw = |quad: Quad| -> anyhow::Result<image::RgbaImage> {
+            let mut scene = Scene::default();
+            scene.insert_primitive(quad);
+            scene.finish();
+            WgpuRenderer::new_headless(&context, size)?.render_to_image(&scene)
+        };
+        for radius in [1., 8., 30.] {
+            for smoothing in [0., 0.6, 1.] {
+                let corner_radii = gpui::Corners::all(ScaledPixels(radius));
+                let rounded = draw(Quad {
+                    corner_radii,
+                    corner_smoothing: smoothing,
+                    ..test_quad(shape, all, white)
+                })?;
+                let clip = gpui::RoundedClip {
+                    bounds: shape,
+                    corner_radii,
+                    corner_smoothing: smoothing,
+                    ..Default::default()
+                };
+                for clips in [[clip, Default::default()], [Default::default(), clip]] {
+                    let mut quad = test_quad(all, shape, white);
+                    quad.content_mask.clips = clips;
+                    let clipped = draw(quad)?;
+                    for (x, y, pixel) in rounded.enumerate_pixels() {
+                        let other = clipped.get_pixel(x, y);
+                        // Without smoothing, boxes are a little dark at their edges, as they
+                        // blend with a border that isn't there.
+                        let wanted = if smoothing > 0. {
+                            pixel[0]
+                        } else {
+                            let half = [50. - radius, 30. - radius];
+                            let over = [
+                                ((x as f32 + 0.5 - 60.).abs() - half[0]).max(0.),
+                                ((y as f32 + 0.5 - 40.).abs() - half[1]).max(0.),
+                            ];
+                            let outside = over[0].hypot(over[1]) - radius;
+                            ((0.5 - outside).clamp(0., 1.) * 255.).round() as u8
+                        };
+                        let apart = wanted.abs_diff(other[0]);
+                        assert!(
+                            apart <= 6,
+                            "radius {radius}, smoothing {smoothing}, at {x}, {y}: {apart}"
+                        );
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
     #[cfg(all(feature = "test-support", not(target_family = "wasm")))]
     #[test]
     fn a_picture_is_the_corner_of_what_is_drawn() -> anyhow::Result<()> {

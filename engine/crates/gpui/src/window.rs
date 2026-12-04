@@ -995,7 +995,7 @@ pub struct Hitbox {
 impl Hitbox {
     /// Tests the actual regions, including the content mask, without occlusion checks.
     pub fn contains(&self, point: &Point<Pixels>) -> bool {
-        self.content_mask.bounds.contains(point)
+        self.content_mask.shows(point)
             && self.fragments.as_ref().map_or_else(
                 || self.bounds.contains(point),
                 |fragments| fragments.iter().any(|bounds| bounds.contains(point)),
@@ -1379,7 +1379,9 @@ pub struct Window {
     pub(crate) viewport_size: Size<Pixels>,
     pub(crate) layout_engine: Option<TaffyLayoutEngine>,
     /// What's seen of the scroll layer being prepainted or painted.
-    scroll_layer_clip: Option<Bounds<Pixels>>,
+    scroll_layer_clip: Option<ContentMask<Pixels>>,
+    /// What [`Style::clip_to_corners`] is, where it's not set.
+    pub(crate) clip_to_corners: Option<bool>,
     pub(crate) text_selection: TextSelection,
     pub(crate) text_selection_color: Option<Hsla>,
     live_scrolls: FxHashMap<ScrollLayerId, LiveScrollEntry>,
@@ -2180,6 +2182,7 @@ impl Window {
             viewport_size: content_size,
             layout_engine: Some(TaffyLayoutEngine::new()),
             scroll_layer_clip: None,
+            clip_to_corners: None,
             text_selection: TextSelection::default(),
             text_selection_color: None,
             live_scrolls: FxHashMap::default(),
@@ -2288,13 +2291,136 @@ pub struct DispatchEventResult {
 /// rendered. Currently, only rectangular content masks are supported, but we give the mask its own type
 /// to leave room to support more complex shapes in the future. Edge fades are evaluated in
 /// window space against these axis-aligned bounds and are not transform-aware.
-#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Copy, Clone, Debug, Default, PartialEq)]
 #[repr(C)]
 pub struct ContentMask<P: Clone + Debug + Default + PartialEq> {
     /// The bounds
     pub bounds: Bounds<P>,
     /// Edge fade distances. A zero distance leaves that edge fully opaque.
     pub fade_out: Edges<P>,
+    /// Shapes with round corners that cut what's drawn, too. Those without radii do nothing.
+    pub clips: [RoundedClip<P>; 2],
+}
+
+/// A shape with round corners. Its straight edges don't cut anything.
+#[derive(Copy, Clone, Debug, Default, PartialEq)]
+#[repr(C)]
+pub struct RoundedClip<P: Clone + Debug + Default + PartialEq> {
+    /// Where it is.
+    pub bounds: Bounds<P>,
+    /// How round its corners are.
+    pub corner_radii: Corners<P>,
+    /// See [`crate::Styled::rounded_smoothing`].
+    pub corner_smoothing: f32,
+    /// Always 0.
+    pub padding: [u32; 3],
+}
+
+impl<P> RoundedClip<P>
+where
+    P: Clone + Copy + Debug + Default + PartialEq + PartialOrd + Into<f32>,
+{
+    /// Where each corner cuts: whether it's on the right, whether it's at the bottom, and its
+    /// radius and how far it reaches.
+    fn corners(&self) -> [(bool, bool, f32, f32); 4] {
+        let reach = |radius: f32| radius * (1. + self.corner_smoothing);
+        let corners = &self.corner_radii;
+        [
+            (false, false, corners.top_left),
+            (true, false, corners.top_right),
+            (true, true, corners.bottom_right),
+            (false, true, corners.bottom_left),
+        ]
+        .map(|(right, bottom, radius)| {
+            let radius: f32 = radius.into();
+            (right, bottom, radius, reach(radius))
+        })
+    }
+
+    fn sides(&self) -> [f32; 4] {
+        let (left, top): (f32, f32) = (self.bounds.origin.x.into(), self.bounds.origin.y.into());
+        let (width, height): (f32, f32) = (
+            self.bounds.size.width.into(),
+            self.bounds.size.height.into(),
+        );
+        [left, top, left + width, top + height]
+    }
+
+    /// Whether any of its corners cuts something within `bounds`.
+    fn cuts(&self, bounds: &Bounds<P>) -> bool {
+        let [left, top, right, bottom] = self.sides();
+        let (x, y): (f32, f32) = (bounds.origin.x.into(), bounds.origin.y.into());
+        let (width, height): (f32, f32) = (bounds.size.width.into(), bounds.size.height.into());
+        self.corners()
+            .into_iter()
+            .any(|(is_right, is_bottom, radius, reach)| {
+                let across = if is_right {
+                    x + width > right - reach
+                } else {
+                    x < left + reach
+                };
+                let down = if is_bottom {
+                    y + height > bottom - reach
+                } else {
+                    y < top + reach
+                };
+                radius > 0. && across && down
+            })
+    }
+
+    /// Whether `point` is cut off by one of its corners, taking them as parts of circles.
+    fn cuts_off(&self, point: &Point<P>) -> bool {
+        let [left, top, right, bottom] = self.sides();
+        let (x, y): (f32, f32) = (point.x.into(), point.y.into());
+        self.corners()
+            .into_iter()
+            .any(|(is_right, is_bottom, radius, _)| {
+                let across = if is_right {
+                    x - (right - radius)
+                } else {
+                    left + radius - x
+                };
+                let down = if is_bottom {
+                    y - (bottom - radius)
+                } else {
+                    top + radius - y
+                };
+                radius > 0. && across > 0. && down > 0. && across.hypot(down) > radius
+            })
+    }
+}
+
+impl<P> ContentMask<P>
+where
+    P: Clone + Copy + Debug + Default + PartialEq + PartialOrd + Into<f32>,
+{
+    /// Adds `clips`, and drops those that cut nothing within the bounds. The first ones win, as
+    /// there's only room for two.
+    pub(crate) fn add_clips(&mut self, clips: &[RoundedClip<P>]) {
+        let mut kept = [RoundedClip::default(); 2];
+        let mut count = 0;
+        let own = self.clips;
+        for clip in own.iter().chain(clips) {
+            if count < kept.len() && clip.cuts(&self.bounds) && !kept[..count].contains(clip) {
+                kept[count] = *clip;
+                count += 1;
+            }
+        }
+        self.clips = kept;
+    }
+
+    /// Whether `point` can be seen.
+    pub(crate) fn shows(&self, point: &Point<P>) -> bool {
+        let [left, top, right, bottom] = RoundedClip {
+            bounds: self.bounds,
+            ..Default::default()
+        }
+        .sides();
+        let (x, y): (f32, f32) = (point.x.into(), point.y.into());
+        (left..=right).contains(&x)
+            && (top..=bottom).contains(&y)
+            && !self.clips.iter().any(|clip| clip.cuts_off(point))
+    }
 }
 
 impl ContentMask<Pixels> {
@@ -2303,6 +2429,12 @@ impl ContentMask<Pixels> {
         ContentMask {
             bounds: self.bounds.scale(factor),
             fade_out: self.fade_out.scale(factor),
+            clips: self.clips.map(|clip| RoundedClip {
+                bounds: clip.bounds.scale(factor),
+                corner_radii: clip.corner_radii.scale(factor),
+                corner_smoothing: clip.corner_smoothing,
+                padding: [0; 3],
+            }),
         }
     }
 
@@ -2327,7 +2459,7 @@ impl ContentMask<Pixels> {
             }
         }
 
-        ContentMask {
+        let mut mask = ContentMask {
             bounds: self.bounds.intersect(&other.bounds),
             fade_out: Edges {
                 top: edge_fade(
@@ -2359,7 +2491,10 @@ impl ContentMask<Pixels> {
                     |a, b| a > b,
                 ),
             },
-        }
+            clips: self.clips,
+        };
+        mask.add_clips(&other.clips);
+        mask
     }
 }
 
@@ -2374,6 +2509,7 @@ mod content_mask_tests {
                 left: px(fade_left),
                 ..Default::default()
             },
+            ..Default::default()
         }
     }
 
@@ -3256,11 +3392,7 @@ impl Window {
 
     #[inline]
     fn snapped_content_mask(&self) -> ContentMask<ScaledPixels> {
-        let mask = self.content_mask();
-        ContentMask {
-            bounds: self.cover_bounds(mask.bounds),
-            fade_out: mask.fade_out.scale(self.scale_factor()),
-        }
+        self.scaled_mask(self.content_mask())
     }
 
     /// Call to prevent the default action of an event. Currently only used to prevent
@@ -4175,12 +4307,25 @@ impl Window {
         }
     }
 
+    /// Has boxes in `f` that don't say it themselves clip to their corners, or not.
+    pub(crate) fn with_clip_to_corners<R>(
+        &mut self,
+        clip: Option<bool>,
+        f: impl FnOnce(&mut Self) -> R,
+    ) -> R {
+        let outer = self.clip_to_corners;
+        self.clip_to_corners = clip.or(outer);
+        let result = f(self);
+        self.clip_to_corners = outer;
+        result
+    }
+
     /// The bounds seen and the mask to paint with, if a scroll view with `mask` can be a layer.
     fn scroll_layer_masks(
         &self,
         (above, below): (Pixels, Pixels),
         mask: &ContentMask<Pixels>,
-    ) -> Option<(Bounds<Pixels>, ContentMask<Pixels>)> {
+    ) -> Option<(ContentMask<Pixels>, ContentMask<Pixels>)> {
         if !self.platform_window.supports_scroll_layers() || self.scroll_layer_clip.is_some() {
             return None;
         }
@@ -4189,9 +4334,11 @@ impl Window {
             return None;
         }
         let mut painted = mask;
+        // The layer is cut where it's seen. What's in it moves.
+        painted.clips = Default::default();
         painted.bounds.origin.y -= above;
         painted.bounds.size.height += above + below;
-        Some((mask.bounds, painted))
+        Some((mask, painted))
     }
 
     /// How much above and below the view to prepare, if a scroll view with `mask` is a layer.
@@ -4211,7 +4358,7 @@ impl Window {
 
     fn with_scroll_layer<R>(
         &mut self,
-        clip: Bounds<Pixels>,
+        clip: ContentMask<Pixels>,
         painted: ContentMask<Pixels>,
         f: impl FnOnce(&mut Self) -> R,
     ) -> R {
@@ -4255,7 +4402,7 @@ impl Window {
         let start = ScrollLayerStart {
             id,
             view: self.current_view(),
-            clip: self.cover_bounds(clip),
+            clip: self.scaled_mask(clip),
             painted: self.cover_bounds(painted.bounds),
             live: self
                 .live_scrolls
@@ -4367,7 +4514,8 @@ impl Window {
     pub(crate) fn hitbox_mask(&self) -> ContentMask<Pixels> {
         let mut mask = self.content_mask();
         if let Some(clip) = &self.scroll_layer_clip {
-            mask.bounds = mask.bounds.intersect(clip);
+            mask.bounds = mask.bounds.intersect(&clip.bounds);
+            mask.add_clips(&clip.clips);
         }
         mask
     }
@@ -4428,7 +4576,18 @@ impl Window {
         ContentMask {
             bounds: self.cover_bounds(mask.bounds),
             fade_out: mask.fade_out.scale(self.scale_factor()),
+            clips: self.scaled_clips(mask.clips),
         }
+    }
+
+    /// On the same pixels as the box that they're of.
+    fn scaled_clips(&self, clips: [RoundedClip<Pixels>; 2]) -> [RoundedClip<ScaledPixels>; 2] {
+        clips.map(|clip| RoundedClip {
+            bounds: self.snap_bounds(clip.bounds),
+            corner_radii: clip.corner_radii.scale(self.scale_factor()),
+            corner_smoothing: clip.corner_smoothing,
+            padding: [0; 3],
+        })
     }
 
     /// Has the frame being made presented, so that the platform's frames pace what's going on.
@@ -4541,7 +4700,7 @@ impl Window {
             bounds,
             content_mask: ContentMask {
                 bounds,
-                fade_out: Edges::default(),
+                ..Default::default()
             },
             corner_radii: Corners::default(),
             corner_smoothing: 0.0,
@@ -5234,7 +5393,8 @@ impl Window {
                 self.next_frame.scene.insert_primitive(Quad {
                     content_mask: ContentMask {
                         bounds: content_mask_bounds,
-                        ..Default::default()
+                        fade_out: Default::default(),
+                        clips: quad.content_mask.clips,
                     },
                     ..quad
                 });
@@ -6124,7 +6284,8 @@ impl Window {
         let mut content_mask = self.content_mask();
         // Content painted beyond a scroll layer's view isn't there to click on.
         if let Some(clip) = &self.scroll_layer_clip {
-            content_mask.bounds = content_mask.bounds.intersect(clip);
+            content_mask.bounds = content_mask.bounds.intersect(&clip.bounds);
+            content_mask.add_clips(&clip.clips);
         }
         let hitbox_id = self.next_hitbox_id;
         self.next_hitbox_id = self.next_hitbox_id.next();

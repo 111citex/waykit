@@ -143,6 +143,20 @@ mod source {
     pub struct ContentMask {
         pub bounds: Bounds,
         pub fade_out: Edges,
+        pub clip0: RoundedClip,
+        pub clip1: RoundedClip,
+    }
+
+    /// A shape with round corners that cuts what's drawn. None if its radii are zero.
+    #[repr(C)]
+    #[derive(Clone, Copy, Wgsl)]
+    pub struct RoundedClip {
+        pub bounds: Bounds,
+        pub corner_radii: Corners,
+        pub corner_smoothing: f32,
+        pub padding0: u32,
+        pub padding1: u32,
+        pub padding2: u32,
     }
 
     impl ContentMask {

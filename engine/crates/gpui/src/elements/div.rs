@@ -3420,28 +3420,32 @@ impl Interactivity {
                     }
                 }
 
+                let clip_to_corners = style.clip_to_corners;
                 window.with_text_style(style.text_style().cloned(), |window| {
-                    window.prepaint_scroll_content(
-                        self.scroll_layer(&style),
-                        style.overflow_mask(bounds, window.rem_size()),
-                        |window| {
-                            let hitbox = if self.should_insert_hitbox(&style, window, cx) {
-                                let hitbox = window.insert_hitbox_mut(bounds, self.hitbox_behavior);
-                                // attach the group of the div to the hitbox's tags so it can be queried in hit-test related listeners
-                                if let Some(group) = &self.group {
-                                    hitbox.tags.push(group.clone());
-                                }
-                                Some(hitbox.clone())
-                            } else {
-                                None
-                            };
+                    window.with_clip_to_corners(clip_to_corners, |window| {
+                        window.prepaint_scroll_content(
+                            self.scroll_layer(&style),
+                            style.overflow_mask(bounds, window.rem_size(), window.clip_to_corners),
+                            |window| {
+                                let hitbox = if self.should_insert_hitbox(&style, window, cx) {
+                                    let hitbox =
+                                        window.insert_hitbox_mut(bounds, self.hitbox_behavior);
+                                    // attach the group of the div to the hitbox's tags so it can be queried in hit-test related listeners
+                                    if let Some(group) = &self.group {
+                                        hitbox.tags.push(group.clone());
+                                    }
+                                    Some(hitbox.clone())
+                                } else {
+                                    None
+                                };
 
-                            let scroll_offset =
-                                self.clamp_scroll_position(bounds, &style, window, cx);
-                            let result = f(&style, scroll_offset, hitbox, window, cx);
-                            (result, element_state)
-                        },
-                    )
+                                let scroll_offset =
+                                    self.clamp_scroll_position(bounds, &style, window, cx);
+                                let result = f(&style, scroll_offset, hitbox, window, cx);
+                                (result, element_state)
+                            },
+                        )
+                    })
                 })
             },
         )
@@ -3698,11 +3702,13 @@ impl Interactivity {
                 };
 
                 let paint_content_mask = |window: &mut Window, cx: &mut App| {
-                    window.paint_scroll_content(
-                        scroll_layer,
-                        style.overflow_mask(bounds, window.rem_size()),
-                        |window| paint_tab_group(window, cx),
-                    );
+                    window.with_clip_to_corners(style.clip_to_corners, |window| {
+                        window.paint_scroll_content(
+                            scroll_layer,
+                            style.overflow_mask(bounds, window.rem_size(), window.clip_to_corners),
+                            |window| paint_tab_group(window, cx),
+                        )
+                    });
                 };
 
                 let paint_text_style = |window: &mut Window, cx: &mut App| {

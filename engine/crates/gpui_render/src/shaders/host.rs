@@ -31,6 +31,21 @@ impl From<gpui::ContentMask<gpui::ScaledPixels>> for common::ContentMask {
         Self {
             bounds: mask.bounds.into(),
             fade_out: mask.fade_out.into(),
+            clip0: mask.clips[0].into(),
+            clip1: mask.clips[1].into(),
+        }
+    }
+}
+
+impl From<gpui::RoundedClip<gpui::ScaledPixels>> for common::RoundedClip {
+    fn from(clip: gpui::RoundedClip<gpui::ScaledPixels>) -> Self {
+        Self {
+            bounds: clip.bounds.into(),
+            corner_radii: clip.corner_radii.into(),
+            corner_smoothing: clip.corner_smoothing,
+            padding0: 0,
+            padding1: 0,
+            padding2: 0,
         }
     }
 }

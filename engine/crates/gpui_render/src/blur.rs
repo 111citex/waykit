@@ -34,6 +34,7 @@ pub enum FilterCompositeClip {
 pub struct FilterCompositeParameters {
     pub bounds: Bounds<ScaledPixels>,
     pub content_mask: Bounds<ScaledPixels>,
+    pub clips: [gpui::RoundedClip<ScaledPixels>; 2],
     pub corner_radii: Corners<ScaledPixels>,
     pub corner_smoothing: f32,
     pub blur_radius: f32,
@@ -94,6 +95,12 @@ impl BlurUniforms {
                 texture_size,
             )
         }
+    }
+
+    /// Cuts what's composited at round corners, too.
+    pub fn with_clips(mut self, clips: [gpui::RoundedClip<ScaledPixels>; 2]) -> Self {
+        [self.clip0, self.clip1] = clips.map(Into::into);
+        self
     }
 
     pub fn composite(
@@ -229,6 +236,8 @@ fn empty_uniforms(downsample_mode: DownsampleMode) -> BlurUniforms {
         padding0: 0,
         padding1: 0,
         padding2: 0,
+        clip0: gpui::RoundedClip::default().into(),
+        clip1: gpui::RoundedClip::default().into(),
     }
 }
 

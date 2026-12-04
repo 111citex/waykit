@@ -496,6 +496,57 @@ mod tests {
         Ok(())
     }
 
+    /// Glass leaves what's behind a cut corner as it is.
+    #[cfg(all(feature = "test-support", not(target_family = "wasm")))]
+    #[test]
+    fn glass_is_cut_at_round_corners() -> anyhow::Result<()> {
+        let context = WgpuContext::new_headless(None)?;
+        let size = gpui::size(DevicePixels(120), DevicePixels(80));
+        let all = test_bounds(0., 0., 120., 80.);
+        for own_smoothing in [0., 0.6] {
+            let draw = |clips: bool| -> anyhow::Result<image::RgbaImage> {
+                let mut scene = Scene::default();
+                for stripe in 0..60 {
+                    let bounds = test_bounds(stripe as f32 * 2., 0., 1., 80.);
+                    scene.insert_primitive(test_quad(bounds, all, gpui::hsla(0., 0., 1., 1.)));
+                }
+                let mut content_mask = gpui::ContentMask {
+                    bounds: all,
+                    ..Default::default()
+                };
+                if clips {
+                    content_mask.clips[1] = gpui::RoundedClip {
+                        bounds: all,
+                        corner_radii: gpui::Corners::all(ScaledPixels(30.)),
+                        corner_smoothing: 0.6,
+                        ..Default::default()
+                    };
+                }
+                scene.insert_primitive(BackdropFilter {
+                    order: 0,
+                    bounds: all,
+                    content_mask,
+                    corner_radii: gpui::Corners::default(),
+                    corner_smoothing: own_smoothing,
+                    filters: smallvec![gpui::ScaledFilter::Blur(ScaledPixels(8.))],
+                    opacity: 1.,
+                });
+                scene.finish();
+                WgpuRenderer::new_headless(&context, size)?.render_to_image(&scene)
+            };
+            let contrast = |image: &image::RgbaImage, x: u32, y: u32| {
+                image.get_pixel(x, y)[0].abs_diff(image.get_pixel(x + 1, y)[0])
+            };
+            let (cut, whole) = (draw(true)?, draw(false)?);
+            for (x, y) in [(0, 0), (118, 0), (0, 79), (118, 79)] {
+                assert!(contrast(&cut, x, y) > 200, "{own_smoothing}: {x}, {y}");
+                assert!(contrast(&whole, x, y) < 60, "{own_smoothing}: {x}, {y}");
+            }
+            assert!(contrast(&cut, 60, 40) < 60);
+        }
+        Ok(())
+    }
+
     /// What's in a box is cut where the box itself ends.
     #[cfg(all(feature = "test-support", not(target_family = "wasm")))]
     #[test]

@@ -18,7 +18,7 @@ pub(super) struct FrameUniformRequirements {
     pub(super) surface_count: u64,
 }
 
-const _: () = assert!(std::mem::size_of::<BlurUniforms>() == 112);
+const _: () = assert!(std::mem::size_of::<BlurUniforms>() == 208);
 
 impl WgpuRenderer {
     fn draw_filter_pass(
@@ -162,7 +162,8 @@ impl WgpuRenderer {
             parameters.clip,
             source_size,
             [self.target.width() as f32, self.target.height() as f32],
-        );
+        )
+        .with_clips(parameters.clips);
         let resources = self.resources();
         let pipeline = if uniforms.corner_smoothing > 0.0 {
             &resources.pipelines.smoothed_blur_composite
@@ -213,6 +214,7 @@ impl WgpuRenderer {
                 FilterCompositeParameters {
                     bounds,
                     content_mask: bounds,
+                    clips: Default::default(),
                     corner_radii: Corners::default(),
                     corner_smoothing: 0.0,
                     blur_radius: 0.0,

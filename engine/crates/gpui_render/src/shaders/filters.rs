@@ -110,6 +110,8 @@ pub mod blur {
         pub padding0: u32,
         pub padding1: u32,
         pub padding2: u32,
+        pub clip0: RoundedClip,
+        pub clip1: RoundedClip,
     }
     uniform!(group(1), binding(0), BLUR_LOCALS: BlurUniforms);
     texture!(group(1), binding(1), BLUR_TEXTURE: Texture2D<f32>);
@@ -141,7 +143,10 @@ pub mod blur {
             position / get!(BLUR_LOCALS).target_size,
             0.0,
         );
-        let factor = coverage * get!(BLUR_LOCALS).opacity;
+        let factor = coverage
+            * get!(BLUR_LOCALS).opacity
+            * rounded_clip_coverage(get!(BLUR_LOCALS).clip0, position)
+            * rounded_clip_coverage(get!(BLUR_LOCALS).clip1, position);
         vec4f(
             blurred.x * factor,
             blurred.y * factor,

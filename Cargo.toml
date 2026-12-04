@@ -11,20 +11,25 @@ publish = false
 exclude = ["engine"]
 
 [features]
-default = ["onest-font", "video"]
+default = ["onest-font", "video", "global-shortcuts"]
 # Includes the Onest font, and uses it for text that isn't given another.
 onest-font = []
 # Plays video and sound.
 video = ["dep:alhazen-core"]
+# Shortcuts that work while another app is in front, through the desktop.
+global-shortcuts = ["dep:ashpd", "dep:futures"]
 
 [dependencies]
 gpui = { path = "engine/crates/gpui", package = "gpui-ce" }
 gpui_platform = { path = "engine/crates/gpui_platform", package = "gpui_ce_platform", features = ["wayland"] }
 flate2 = "1"
 alhazen-core = { version = "0.7.3", optional = true }
+ashpd = { version = "0.14", default-features = false, features = ["async-io", "global_shortcuts"], optional = true }
+futures = { version = "0.3", optional = true }
 
 [dev-dependencies]
 tempfile = "3"
+gpui = { path = "engine/crates/gpui", package = "gpui-ce", features = ["test-support"] }
 
 # Decoding unoptimized is many times slower than real time.
 [profile.dev.package.rav1d]

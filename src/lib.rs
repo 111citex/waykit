@@ -20,6 +20,7 @@ pub fn application() -> Application {
 
 pub mod components;
 mod system;
+pub mod shortcuts;
 pub mod theme;
 #[cfg(feature = "video")]
 pub mod video;

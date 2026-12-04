@@ -1251,6 +1251,13 @@ impl App {
         self.platform.is_cursor_visible()
     }
 
+    /// Hides the pointer until the mouse moves, such as over a video that's playing.
+    ///
+    /// It only hides while the pointer is over one of the app's windows.
+    pub fn hide_cursor_until_mouse_moves(&self) {
+        self.platform.hide_cursor_until_mouse_moves();
+    }
+
     /// Returns whether non-essential animations should render in a static state.
     ///
     /// Check this before you start a decorative animation, such as a spinner that only

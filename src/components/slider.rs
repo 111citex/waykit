@@ -258,15 +258,16 @@ impl RenderOnce for Slider {
                     .rounded_full()
                     .bg(track_color),
             )
-            // The filled part's round start, under the knob at the left end.
+            // The filled part's round start. It ends exactly where the rest begins, so the two
+            // never overlap: overlapping, a see-through color would show darker there.
             .child(
                 div()
                     .absolute()
                     .top(px(half - thickness / 2.))
                     .left_0()
                     .h(px(thickness))
-                    .w(px(half + thickness))
-                    .rounded_full()
+                    .w(px(half))
+                    .rounded_l(px(thickness / 2.))
                     .bg(fill_color),
             )
             // Laid out between the knob's centers at the ends.

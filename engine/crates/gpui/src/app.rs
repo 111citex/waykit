@@ -3314,6 +3314,17 @@ impl App {
         self.platform.can_select_mixed_files_and_dirs()
     }
 
+    /// Lets go of a video's texture in every window. See [`Window::paint_video`].
+    pub fn drop_video(&mut self, video: u64, current_window: Option<&mut Window>) {
+        for window in self.windows.values_mut().flatten() {
+            window.drop_video(video);
+        }
+        // Taken out while it's updated.
+        if let Some(window) = current_window {
+            window.drop_video(video);
+        }
+    }
+
     /// Removes an image from the sprite atlas on all windows.
     ///
     /// A window that is being updated is not in `App.windows`, so pass it as `current_window` to

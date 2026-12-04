@@ -1417,6 +1417,7 @@ pub struct Window {
     pub(crate) next_tooltip_id: TooltipId,
     pub(crate) tooltip_bounds: Option<TooltipBounds>,
     pub(crate) next_frame_callbacks: Rc<RefCell<Vec<FrameCallback>>>,
+    full_frame_rate: Rc<Cell<Option<Instant>>>,
     pub(crate) dirty_views: FxHashSet<EntityId>,
     focus_listeners: SubscriberSet<(), AnyWindowFocusListener>,
     pub(crate) focus_lost_listeners: SubscriberSet<(), AnyObserver>,
@@ -1612,6 +1613,22 @@ fn default_bounds(display_id: Option<DisplayId>, cx: &mut App) -> WindowBounds {
     window_bounds_ctor(Bounds::new(final_origin, base_size))
 }
 
+/// How long frames come at the full rate after [`Window::request_full_frame_rate`]. Longer than a
+/// frame of any video takes.
+const FULL_FRAME_RATE_LASTS: Duration = Duration::from_millis(100);
+
+/// A frame of a video, for [`Window::paint_video`].
+pub struct VideoFrameParams<'a> {
+    /// The same for all frames of a video, and no other's.
+    pub video: u64,
+    /// How big the frame is.
+    pub size: Size<DevicePixels>,
+    /// Another one for each frame.
+    pub number: u64,
+    /// The frame's rows, without gaps between them.
+    pub bgra: &'a Arc<[u8]>,
+}
+
 impl Window {
     pub(crate) fn new(
         handle: AnyWindowHandle,
@@ -1692,6 +1709,7 @@ impl Window {
         let next_frame_callbacks: Rc<RefCell<Vec<FrameCallback>>> = Default::default();
         let input_rate_tracker = Rc::new(RefCell::new(InputRateTracker::default()));
         let last_frame_time = Rc::new(Cell::new(None));
+        let full_frame_rate = Rc::new(Cell::new(None::<Instant>));
 
         platform_window
             .request_decorations(window_decorations.unwrap_or(WindowDecorations::Server));
@@ -1849,6 +1867,7 @@ impl Window {
             let active = active.clone();
             let needs_present = needs_present.clone();
             let next_frame_callbacks = next_frame_callbacks.clone();
+            let full_frame_rate = full_frame_rate.clone();
             let input_rate_tracker = input_rate_tracker.clone();
             let mut deferred_force_render = false;
             move |request_frame_options| {
@@ -1892,7 +1911,12 @@ impl Window {
                         && next_frame_callbacks.borrow().is_empty())
                 {
                     None
-                } else if !active.get() && !input_rate_tracker.borrow_mut().is_high_rate() {
+                } else if !active.get()
+                    && full_frame_rate
+                        .get()
+                        .is_none_or(|asked| asked.elapsed() > FULL_FRAME_RATE_LASTS)
+                    && !input_rate_tracker.borrow_mut().is_high_rate()
+                {
                     inactive_frame_interval
                 } else if let Some(ThermalState::Critical | ThermalState::Serious) = thermal_state {
                     Some(Duration::from_micros(16667))
@@ -2181,6 +2205,7 @@ impl Window {
             rendered_frame: Frame::new(DispatchTree::new(cx.keymap.clone(), cx.actions.clone())),
             next_frame: Frame::new(DispatchTree::new(cx.keymap.clone(), cx.actions.clone())),
             next_frame_callbacks,
+            full_frame_rate,
             next_hitbox_id: HitboxId(0),
             next_tooltip_id: TooltipId::default(),
             tooltip_bounds: None,
@@ -2790,6 +2815,14 @@ impl Window {
         // Next-frame callbacks create frame demand without dirtying the
         // window, so the platform's frame source must be woken explicitly.
         self.invalidator.wake_platform();
+    }
+
+    /// Has the next frames come at the display's rate, even if the window isn't active.
+    ///
+    /// Keep calling it for as long as that's needed, such as while a video plays. Inactive windows are
+    /// slowed down otherwise, see [`WindowOptions::inactive_frame_interval`].
+    pub fn request_full_frame_rate(&self) {
+        self.full_frame_rate.set(Some(Instant::now()));
     }
 
     /// Schedule a frame to be drawn on the next animation frame.
@@ -5578,6 +5611,64 @@ impl Window {
             })?
             .expect("Callback above only returns Some");
 
+        self.paint_tile(
+            visible_bounds,
+            image_bounds,
+            corner_radii,
+            corner_smoothing,
+            tile,
+            grayscale,
+        );
+        Ok(())
+    }
+
+    /// Paints a frame of a video from a texture of the video's own, which is written over when
+    /// `number` changes. `video` is the same for all its frames, and the frame is BGRA rows.
+    ///
+    /// Let go of the texture with [`App::drop_video`] when the video isn't shown any more.
+    pub fn paint_video(
+        &mut self,
+        bounds: Bounds<Pixels>,
+        image_bounds: Bounds<Pixels>,
+        corner_radii: Corners<Pixels>,
+        corner_smoothing: f32,
+        frame: VideoFrameParams<'_>,
+    ) {
+        self.invalidator.debug_assert_paint();
+        let visible_bounds = bounds.intersect(&image_bounds);
+        if visible_bounds.is_empty() || image_bounds.is_empty() {
+            return;
+        }
+        let tile = self
+            .sprite_atlas
+            .video_frame(frame.video, frame.size, frame.number, frame.bgra);
+        if let Some(tile) = tile {
+            self.paint_tile(
+                visible_bounds,
+                image_bounds,
+                corner_radii,
+                corner_smoothing,
+                tile,
+                false,
+            );
+        }
+    }
+
+    /// Lets go of a video's texture in this window.
+    pub fn drop_video(&mut self, video: u64) {
+        self.sprite_atlas.drop_video(video);
+    }
+
+    /// Paints the part of `tile` that's in `visible_bounds`.
+    fn paint_tile(
+        &mut self,
+        visible_bounds: Bounds<Pixels>,
+        image_bounds: Bounds<Pixels>,
+        corner_radii: Corners<Pixels>,
+        corner_smoothing: f32,
+        tile: AtlasTile,
+        grayscale: bool,
+    ) {
         let visible_bounds_snapped = self.snap_bounds(visible_bounds);
 
         let sub_tile = if visible_bounds == image_bounds {
@@ -5635,7 +5726,6 @@ impl Window {
             tile: sub_tile,
             opacity: 1.0,
         });
-        Ok(())
     }
 
     /// Paint a surface into the scene for the next frame at the current z-index.
@@ -9224,6 +9314,36 @@ mod tests {
         // subsequent draws of both windows work against a fresh arena.
         cx.update_window(window.into(), |_, window, cx| window.draw(cx).clear(cx))
             .unwrap();
+    }
+
+    #[gpui::test]
+    fn an_inactive_window_is_slowed_down_unless_it_asks_not_to_be(cx: &mut TestAppContext) {
+        let window = cx.add_window(|_, _| EmptyView);
+        let test_window = cx.test_window(window.into());
+        test_window.simulate_active_status_change(false);
+        cx.run_until_parked();
+
+        // How many of these frames, which come right after each other, are served.
+        let mut served = |asks: bool| {
+            (0..6)
+                .filter(|_| {
+                    let ran = Rc::new(Cell::new(false));
+                    window
+                        .update(cx, |_, window, _| {
+                            let ran = ran.clone();
+                            window.on_next_frame(move |_, _| ran.set(true));
+                            if asks {
+                                window.request_full_frame_rate();
+                            }
+                        })
+                        .unwrap();
+                    test_window.simulate_frame_request(RequestFrameOptions::default());
+                    ran.get()
+                })
+                .count()
+        };
+        assert!(served(false) <= 1);
+        assert_eq!(served(true), 6);
     }
 
     /// Platforms that stop requesting frames for idle windows (currently web)

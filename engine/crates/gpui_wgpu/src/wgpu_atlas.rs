@@ -33,7 +33,31 @@ struct PendingUpload {
     texture: wgpu::Texture,
     bytes_per_pixel: u32,
     bounds: Bounds<DevicePixels>,
-    data: Vec<u8>,
+    data: UploadBytes,
+}
+
+enum UploadBytes {
+    Owned(Vec<u8>),
+    Shared(Arc<[u8]>),
+}
+
+impl ops::Deref for UploadBytes {
+    type Target = [u8];
+
+    fn deref(&self) -> &[u8] {
+        match self {
+            Self::Owned(bytes) => bytes,
+            Self::Shared(bytes) => bytes,
+        }
+    }
+}
+
+/// A video's own texture, and the frame last written to it.
+#[derive(Clone, Copy)]
+struct VideoTexture {
+    id: AtlasTextureId,
+    size: Size<DevicePixels>,
+    number: u64,
 }
 
 /// The atlas as one frame needs it. Painting the next frame can reuse a tile's space or a
@@ -105,6 +129,7 @@ struct WgpuAtlasState {
     glyph_cache: GlyphAtlasCache,
     pending_uploads: Vec<PendingUpload>,
     next_texture_identity: u64,
+    videos: FxHashMap<u64, VideoTexture>,
 }
 
 #[derive(Clone)]
@@ -131,6 +156,7 @@ impl WgpuAtlas {
             glyph_cache: Default::default(),
             pending_uploads: Vec::new(),
             next_texture_identity: 0,
+            videos: FxHashMap::default(),
         }))
     }
 
@@ -185,6 +211,7 @@ impl WgpuAtlas {
         lock.tiles_by_key.clear();
         lock.glyph_cache.clear();
         lock.pending_uploads.clear();
+        lock.videos.clear();
     }
 
     /// Handles device lost by clearing all textures and cached tiles.
@@ -198,6 +225,7 @@ impl WgpuAtlas {
         lock.tiles_by_key.clear();
         lock.glyph_cache.clear();
         lock.pending_uploads.clear();
+        lock.videos.clear();
     }
 }
 
@@ -240,6 +268,20 @@ impl PlatformAtlas for WgpuAtlas {
             Some(lock.insert_tile(key, glyph.size, &glyph.pixels)?)
         };
         Ok(lock.glyph_cache.insert(params, &glyph, tile))
+    }
+
+    fn video_frame(
+        &self,
+        video: u64,
+        size: Size<DevicePixels>,
+        number: u64,
+        bgra: &Arc<[u8]>,
+    ) -> Option<AtlasTile> {
+        self.0.lock().video_frame(video, size, number, bgra)
+    }
+
+    fn drop_video(&self, video: u64) {
+        self.0.lock().drop_video(video);
     }
 
     fn remove(&self, key: &AtlasKey) {
@@ -305,6 +347,7 @@ impl WgpuAtlasState {
             if let Some(tile) = textures
                 .iter_mut()
                 .rev()
+                .filter(|texture| !texture.is_video)
                 .find_map(|texture| texture.allocate(size))
             {
                 return Some(tile);
@@ -369,6 +412,7 @@ impl WgpuAtlasState {
             view,
             identity,
             live_atlas_keys: 0,
+            is_video: false,
         };
 
         if let Some(ix) = index {
@@ -388,6 +432,125 @@ impl WgpuAtlasState {
         }
     }
 
+    fn video_frame(
+        &mut self,
+        video: u64,
+        size: Size<DevicePixels>,
+        number: u64,
+        bgra: &Arc<[u8]>,
+    ) -> Option<AtlasTile> {
+        let (width, height) = (
+            usize::try_from(size.width.0).ok()?,
+            usize::try_from(size.height.0).ok()?,
+        );
+        let most = self.max_texture_size as usize;
+        if !(1..=most).contains(&width)
+            || !(1..=most).contains(&height)
+            || bgra.len() != width * height * 4
+        {
+            return None;
+        }
+        let known = self
+            .videos
+            .get(&video)
+            .copied()
+            .filter(|known| known.size == size);
+        let id = match known {
+            Some(known) => known.id,
+            None => {
+                self.drop_video(video);
+                self.push_video_texture(size)
+            }
+        };
+        if known.is_none_or(|known| known.number != number) {
+            let texture = self.storage.get(id)?;
+            let data = if texture.format == wgpu::TextureFormat::Rgba8Unorm {
+                UploadBytes::Owned(swizzle_upload_data(bgra, texture.format))
+            } else {
+                UploadBytes::Shared(bgra.clone())
+            };
+            // A frame that wasn't written yet never will be seen.
+            self.pending_uploads.retain(|upload| upload.id != id);
+            self.pending_uploads.push(PendingUpload {
+                id,
+                texture: texture.texture.clone(),
+                bytes_per_pixel: 4,
+                bounds: Bounds {
+                    origin: Point::default(),
+                    size,
+                },
+                data,
+            });
+            self.videos.insert(video, VideoTexture { id, size, number });
+        }
+        Some(AtlasTile {
+            texture_id: id,
+            tile_id: gpui::TileId(0),
+            padding: 0,
+            bounds: Bounds {
+                origin: Point::default(),
+                size,
+            },
+        })
+    }
+
+    /// A texture of just this size, that nothing else is put in.
+    fn push_video_texture(&mut self, size: Size<DevicePixels>) -> AtlasTextureId {
+        let identity = WgpuTextureIdentity(self.next_texture_identity);
+        self.next_texture_identity = self.next_texture_identity.wrapping_add(1);
+        let format = self.color_texture_format;
+        let texture = self.device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("video"),
+            size: wgpu::Extent3d {
+                width: size.width.0 as u32,
+                height: size.height.0 as u32,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format,
+            usage: wgpu::TextureUsages::TEXTURE_BINDING
+                | wgpu::TextureUsages::COPY_DST
+                | wgpu::TextureUsages::COPY_SRC,
+            view_formats: &[],
+        });
+        let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
+        let list = &mut self.storage[AtlasTextureKind::Polychrome];
+        let index = list.free_list.pop().unwrap_or_else(|| {
+            list.textures.push(None);
+            list.textures.len() - 1
+        });
+        let id = AtlasTextureId {
+            index: index as u32,
+            kind: AtlasTextureKind::Polychrome,
+        };
+        list.textures[index] = Some(WgpuAtlasTexture {
+            id,
+            allocator: BucketedAtlasAllocator::new(device_size_to_etagere(size)),
+            format,
+            texture,
+            view,
+            identity,
+            live_atlas_keys: 0,
+            is_video: true,
+        });
+        id
+    }
+
+    fn drop_video(&mut self, video: u64) {
+        let Some(VideoTexture { id, .. }) = self.videos.remove(&video) else {
+            return;
+        };
+        self.pending_uploads.retain(|upload| upload.id != id);
+        let list = &mut self.storage[id.kind];
+        if let Some(texture) = list.textures.get_mut(id.index as usize)
+            && texture.take().is_some()
+        {
+            list.free_list.push(id.index as usize);
+        }
+    }
+
     fn upload_texture(&mut self, id: AtlasTextureId, bounds: Bounds<DevicePixels>, bytes: &[u8]) {
         let Some(texture) = self.storage.get(id) else {
             return;
@@ -397,7 +560,7 @@ impl WgpuAtlasState {
             texture: texture.texture.clone(),
             bytes_per_pixel: u32::from(texture.bytes_per_pixel()),
             bounds,
-            data: swizzle_upload_data(bytes, texture.format),
+            data: UploadBytes::Owned(swizzle_upload_data(bytes, texture.format)),
         });
     }
 }
@@ -448,6 +611,7 @@ impl ops::Index<AtlasTextureId> for WgpuAtlasStorage {
 }
 
 struct WgpuAtlasTexture {
+    is_video: bool,
     id: AtlasTextureId,
     allocator: BucketedAtlasAllocator,
     texture: wgpu::Texture,
@@ -564,6 +728,60 @@ mod tests {
             .get_or_insert_with(&key, &mut build)?
             .expect("tile should be created");
         atlas.remove(&key);
+        atlas.before_frame();
+        Ok(())
+    }
+
+    #[test]
+    fn a_video_keeps_one_texture_of_its_own() -> anyhow::Result<()> {
+        let (device, queue) = test_device_and_queue()?;
+        let atlas = WgpuAtlas::new(device, queue, wgpu::TextureFormat::Bgra8Unorm);
+        let square = |side| Size {
+            width: DevicePixels(side),
+            height: DevicePixels(side),
+        };
+        let frame = |side: i32| -> Arc<[u8]> { vec![7; (side * side * 4) as usize].into() };
+        let waiting = || atlas.0.lock().pending_uploads.len();
+
+        let first = atlas.video_frame(1, square(64), 0, &frame(64)).unwrap();
+        for number in 1..5 {
+            let next = atlas
+                .video_frame(1, square(64), number, &frame(64))
+                .unwrap();
+            assert_eq!(next.texture_id, first.texture_id);
+            assert_eq!(waiting(), 1, "only the newest is written");
+        }
+        atlas.before_frame();
+        atlas.video_frame(1, square(64), 4, &frame(64)).unwrap();
+        assert_eq!(waiting(), 0, "it's written once");
+
+        // Neither other videos nor images go in it.
+        let other = atlas.video_frame(2, square(64), 0, &frame(64)).unwrap();
+        assert_ne!(other.texture_id, first.texture_id);
+        let key = AtlasKey::Image(RenderImageParams {
+            image_id: ImageId(1),
+            frame_index: 0,
+        });
+        let mut build = || Ok(Some((square(1), Cow::Owned(vec![0; 4]))));
+        let image = atlas.get_or_insert_with(&key, &mut build)?.unwrap();
+        assert_ne!(image.texture_id, first.texture_id);
+        assert_ne!(image.texture_id, other.texture_id);
+
+        let count = || {
+            let lock = atlas.0.lock();
+            let list = &lock.storage.polychrome_textures.textures;
+            list.iter().flatten().count()
+        };
+        let before = count();
+        atlas.video_frame(1, square(32), 5, &frame(32)).unwrap();
+        assert_eq!(count(), before, "the old size's texture is gone");
+        atlas.drop_video(1);
+        atlas.drop_video(1);
+        assert_eq!(count(), before - 1);
+        // What doesn't fit its size isn't a frame.
+        assert!(atlas.video_frame(3, square(64), 0, &frame(32)).is_none());
+        assert!(atlas.video_frame(3, square(0), 0, &frame(0)).is_none());
+        assert!(atlas.video_frame(3, square(-1), 0, &frame(1)).is_none());
         atlas.before_frame();
         Ok(())
     }

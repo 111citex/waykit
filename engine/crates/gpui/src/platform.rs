@@ -2001,6 +2001,21 @@ pub trait PlatformAtlas {
     ) -> Result<GlyphAtlasEntry>;
     fn remove(&self, key: &AtlasKey);
 
+    /// The texture of a video's own, with the frame called `number` in it. The frame is BGRA
+    /// rows, and replaces the one before it.
+    fn video_frame(
+        &self,
+        _video: u64,
+        _size: Size<DevicePixels>,
+        _number: u64,
+        _bgra: &Arc<[u8]>,
+    ) -> Option<AtlasTile> {
+        None
+    }
+
+    /// Lets go of a video's texture.
+    fn drop_video(&self, _video: u64) {}
+
     #[cfg(any(test, feature = "test-support", feature = "bench-support"))]
     fn contains(&self, _key: &AtlasKey) -> bool {
         false

@@ -162,10 +162,14 @@ impl Render for Page {
 }
 
 fn open(cx: &mut TestAppContext) -> WindowHandle<Page> {
+    open_with(6, cx)
+}
+
+fn open_with(panel_count: usize, cx: &mut TestAppContext) -> WindowHandle<Page> {
     let window = cx.add_window(|_, cx| {
         let shared = cx.new(|_| Shared { count: 0 });
         let note = cx.new(|_| Note { count: 0 });
-        let panels = (0..6)
+        let panels = (0..panel_count)
             .map(|panel| {
                 let badge = cx.new(|_| Badge {
                     label: format!("badge {panel}"),
@@ -603,4 +607,59 @@ fn turned_off_every_view_is_built_again(cx: &mut TestAppContext) {
     assert_eq!(built, [1; 6]);
     let built: Vec<_> = badges.iter().zip(&before.1).map(|(a, b)| a - b).collect();
     assert_eq!(built, [1; 6]);
+}
+
+/// How long a frame takes with views drawn from the last frame and without, for a page of 60
+/// panels. Run it with `cargo test --release -p gpui-ce --lib retention_bench -- --ignored
+/// --nocapture`.
+#[gpui::test]
+#[ignore = "a benchmark"]
+fn retention_bench(cx: &mut TestAppContext) {
+    const FRAMES: usize = 300;
+    let scenarios: [(&str, fn(usize) -> Change); 4] = [
+        ("a badge in a panel changes", |frame| Change::Badge {
+            panel: frame % 60,
+            text: format!("badge {}", frame % 10),
+        }),
+        ("a panel changes", |frame| Change::Color {
+            panel: frame % 60,
+            color: frame % COLORS.len(),
+        }),
+        ("a row of the page changes", |frame| Change::Row {
+            row: frame % 4,
+            text: format!("row {}", frame % 10),
+        }),
+        ("the pointer moves over hovered words", |frame| {
+            Change::Pointer {
+                x: (frame * 37 % 1200) as f32,
+                y: (frame * 53 % 400) as f32 + 120.,
+                panel: frame % 60,
+            }
+        }),
+    ];
+    for (name, change) in scenarios {
+        let mut took = [std::time::Duration::ZERO; 2];
+        for (index, retention) in [false, true].into_iter().enumerate() {
+            let window = open_with(60, cx);
+            window
+                .update(cx, |_, window, _| window.view_retention = retention)
+                .unwrap();
+            for frame in 0..20 {
+                change(frame).apply(window, cx);
+                cx.run_until_parked();
+            }
+            let started = std::time::Instant::now();
+            for frame in 0..FRAMES {
+                change(frame).apply(window, cx);
+                cx.run_until_parked();
+            }
+            took[index] = started.elapsed() / FRAMES as u32;
+        }
+        println!(
+            "{name}: {:?} a frame built from scratch, {:?} drawn from the last frame, {:.1}x",
+            took[0],
+            took[1],
+            took[0].as_secs_f64() / took[1].as_secs_f64()
+        );
+    }
 }

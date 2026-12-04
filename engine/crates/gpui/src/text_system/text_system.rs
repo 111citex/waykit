@@ -17,6 +17,7 @@ use std::{borrow::Cow, sync::Arc};
 /// [`FontId`]s. To shape text for painting, use the [`WindowTextSystem`](crate::WindowTextSystem) of the
 /// window, which also caches the layouts.
 pub struct TextSystem {
+    default_family: RwLock<Option<crate::SharedString>>,
     pub(super) platform_text_system: Arc<dyn PlatformTextSystem>,
     font_ids_by_font: RwLock<FxHashMap<Font, Result<FontId>>>,
     font_metrics: RwLock<FxHashMap<FontId, FontMetrics>>,
@@ -29,6 +30,7 @@ impl TextSystem {
     /// yourself, except in tests that supply their own platform text system.
     pub fn new(platform_text_system: Arc<dyn PlatformTextSystem>) -> Self {
         TextSystem {
+            default_family: RwLock::default(),
             platform_text_system,
             font_metrics: RwLock::default(),
             font_ids_by_font: RwLock::default(),
@@ -42,6 +44,16 @@ impl TextSystem {
     /// `.SystemUIFont` alias, because the web has no system fonts.
     pub fn all_font_names(&self) -> Vec<String> {
         self.platform_text_system.all_font_names()
+    }
+
+    /// Sets the font family of text that isn't given one, or goes back to the system's with `None`.
+    pub fn set_default_family(&self, family: Option<crate::SharedString>) {
+        *self.default_family.write() = family;
+    }
+
+    /// The font family of text that isn't given one, if it isn't the system's.
+    pub fn default_family(&self) -> Option<crate::SharedString> {
+        self.default_family.read().clone()
     }
 
     /// Registers font files so that [`Font`]s can resolve to them.

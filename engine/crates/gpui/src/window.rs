@@ -2530,6 +2530,9 @@ impl Window {
     /// The current text style. Which is composed of all the style refinements provided to `with_text_style`.
     pub fn text_style(&self) -> TextStyle {
         let mut style = TextStyle::default();
+        if let Some(family) = self.text_system.default_family() {
+            style.font_family = family;
+        }
         for refinement in &self.text_style_stack {
             style.refine(refinement);
         }

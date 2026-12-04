@@ -1564,6 +1564,23 @@ mod test {
         }
 
         #[gpui::test]
+        fn text_without_a_family_uses_the_default_one(cx: &mut TestAppContext) {
+            let (_, _, mut cx) = open(cx, true, false, false);
+            cx.update(|window, cx| {
+                cx.text_system().set_default_family(Some("Onest".into()));
+                assert_eq!(window.text_style().font_family.as_ref(), "Onest");
+                window.text_style_stack.push(gpui::TextStyleRefinement {
+                    font_family: Some("Other".into()),
+                    ..Default::default()
+                });
+                assert_eq!(window.text_style().font_family.as_ref(), "Other");
+                window.text_style_stack.pop();
+                cx.text_system().set_default_family(None);
+                assert_eq!(window.text_style().font_family.as_ref(), ".SystemUIFont");
+            });
+        }
+
+        #[gpui::test]
         fn kept_rows_in_layers_are_the_same_as_fresh_ones(cx: &mut TestAppContext) {
             assert_same_as_fresh(cx, true, false);
         }

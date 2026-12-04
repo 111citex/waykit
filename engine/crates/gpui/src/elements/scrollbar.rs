@@ -104,9 +104,13 @@ pub struct Scrollbar {
 
 impl Scrollbar {
     /// Sets the thumb's color, and its color under the pointer and while dragged.
-    pub fn colors(mut self, color: impl Into<Hsla>, active: impl Into<Hsla>) -> Self {
-        self.color = color.into();
-        self.active_color = active.into();
+    pub fn colors(
+        mut self,
+        color: impl palette::IntoColor<Hsla>,
+        active: impl palette::IntoColor<Hsla>,
+    ) -> Self {
+        self.color = color.into_color();
+        self.active_color = active.into_color();
         self
     }
 }

@@ -416,8 +416,8 @@ fn text_near(texts: &[SelectableText], position: Point<Pixels>) -> Option<&Selec
 
 impl Window {
     /// Sets the color behind selected text.
-    pub fn set_text_selection_color(&mut self, color: impl Into<Hsla>) {
-        self.text_selection_color = Some(color.into());
+    pub fn set_text_selection_color(&mut self, color: impl palette::IntoColor<Hsla>) {
+        self.text_selection_color = Some(color.into_color());
     }
 
     /// The text that's selected, as copying takes it.

@@ -273,6 +273,24 @@ impl Application {
         self
     }
 
+    /// Registers `fonts`, and uses `family` for text that isn't given a family.
+    ///
+    /// The app can choose another one later with [`TextSystem::set_default_family`].
+    pub fn with_default_font(
+        self,
+        family: impl Into<SharedString>,
+        fonts: Vec<std::borrow::Cow<'static, [u8]>>,
+    ) -> Self {
+        {
+            let app = self.0.borrow();
+            match app.text_system.add_fonts(fonts) {
+                Ok(()) => app.text_system.set_default_family(Some(family.into())),
+                Err(error) => log::error!("the default font could not be added: {error:#}"),
+            }
+        }
+        self
+    }
+
     /// Sets the command-line arguments that [`App::restart`] passes to the new process.
     pub fn with_restart_arguments(self, arguments: Vec<OsString>) -> Self {
         self.0.borrow_mut().restart_arguments = arguments;

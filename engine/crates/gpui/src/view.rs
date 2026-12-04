@@ -472,10 +472,8 @@ impl ViewElementState {
         self.drawn_in + 1 == window.frames_drawn
             && !window.refreshing
             && !window.dirty_views.contains(&entity_id)
-            && !cx
-                .entities
-                .reads
-                .changed(&self.reads, window.in_notified_view())
+            && !window.reads_changed(&self.reads, cx)
+            && !window.deferred_changed(&self.prepaint_range, cx)
     }
 
     /// Whether it can be drawn from last frame around the views in it that changed: it was
@@ -484,10 +482,7 @@ impl ViewElementState {
         self.drawn_in + 1 == window.frames_drawn
             && !window.refreshing
             && !window.notified_itself(entity_id)
-            && !cx
-                .entities
-                .reads
-                .changed(&self.own_reads, window.in_notified_view())
+            && !window.reads_changed(&self.own_reads, cx)
     }
 
     /// Draws it in this frame from what it drew last frame.
@@ -548,6 +543,18 @@ fn move_copied_paint(
             }
         },
     );
+}
+
+/// Starts recording what a stretch of drawing reads. See [`crate::app::Recording`].
+fn begin_reads(window: &Window, cx: &App) -> crate::app::Recording {
+    // What was read before belongs to the stretch around it.
+    window.log_ambient_read(cx);
+    cx.entities.reads.begin()
+}
+
+fn end_reads(recording: crate::app::Recording, window: &Window, cx: &App) -> Recorded {
+    window.log_ambient_read(cx);
+    cx.entities.reads.end(recording)
 }
 
 /// Counts `reads` as read again, by a view drawn from last frame: by a view nested in what's
@@ -633,24 +640,25 @@ fn splice_layout(
         };
         let frame = window.frames_drawn;
         let dirty = window.dirty_views.contains(&entity_id);
-        let (prepaint_range, paint_range, layout_root, rebuild) = {
-            let reads = &cx.entities.reads;
+        let (prepaint_range, paint_range, layout_root, rebuild, reads) = {
             let state = window
                 .element_state_mut::<Option<ViewElementState>>(global_id)?
                 .as_ref()?;
             if state.drawn_in + 1 != frame {
                 return None;
             }
-            if !dirty && !reads.changed(&state.reads, false) {
-                continue;
-            }
             (
                 state.prepaint_range.clone(),
                 state.paint_range.clone(),
                 state.layout_root,
-                state.rebuild.clone()?,
+                state.rebuild.clone(),
+                state.reads.clone(),
             )
         };
+        if !dirty && !window.reads_changed_in(&reads, false, cx) {
+            continue;
+        }
+        let rebuild = rebuild?;
         rebuild.paint.as_ref()?;
 
         let set_aside = window.set_inherited(global_id, &rebuild.prepaint);
@@ -938,10 +946,10 @@ impl<V: View> Element for ViewElement<V> {
                 });
 
                 if !known || !unchanged {
-                    let recording = cx.entities.reads.begin();
+                    let recording = begin_reads(window, cx);
                     let mut element = render_view(self.view.take().unwrap(), window, cx);
                     let detached_layout_id = element.request_layout(window, cx);
-                    let reads = cx.entities.reads.end(recording);
+                    let reads = end_reads(recording, window, cx);
                     window.set_layout_logical_children(
                         layout_id,
                         std::slice::from_ref(&detached_layout_id),
@@ -1011,9 +1019,9 @@ impl<V: View> Element for ViewElement<V> {
                         );
                     }
                     Some(Plan::Splice(root, nested, range)) if window.keep_layout_subtree(root) => {
-                        let recording = cx.entities.reads.begin();
+                        let recording = begin_reads(window, cx);
                         let splice = splice_layout(&nested, &range, window, cx);
-                        let reads = cx.entities.reads.end(recording);
+                        let reads = end_reads(recording, window, cx);
                         if let Some(splice) = splice {
                             return (
                                 root,
@@ -1031,10 +1039,10 @@ impl<V: View> Element for ViewElement<V> {
                     _ => {}
                 }
 
-                let recording = cx.entities.reads.begin();
+                let recording = begin_reads(window, cx);
                 let mut element = render_view(self.view.take().unwrap(), window, cx);
                 let layout_id = element.request_layout(window, cx);
-                let reads = cx.entities.reads.end(recording);
+                let reads = end_reads(recording, window, cx);
                 return (
                     layout_id,
                     ViewElementRequestLayoutState {
@@ -1151,11 +1159,11 @@ impl<V: View> Element for ViewElement<V> {
                     if let Some(state) = state.as_mut()
                         && state.cache_key == cache_key
                     {
-                        let recording = cx.entities.reads.begin();
+                        let recording = begin_reads(window, cx);
                         splice_prepaint(state, &mut splice, window, cx);
                         let reads = union_recorded(
                             request_layout.reads.take(),
-                            cx.entities.reads.end(recording),
+                            end_reads(recording, window, cx),
                         );
                         state.reads = reads.all;
                         state.own_reads = state.own_reads.union(&reads.own);
@@ -1184,7 +1192,7 @@ impl<V: View> Element for ViewElement<V> {
                 }
 
                 let prepaint_start = window.prepaint_index();
-                let recording = cx.entities.reads.begin();
+                let recording = begin_reads(window, cx);
                 window.view_children.push(Vec::new());
                 let mut layout_root = request_layout.layout_id;
                 let element = if cached {
@@ -1247,7 +1255,7 @@ impl<V: View> Element for ViewElement<V> {
                     window.view_children.pop().unwrap_or_default().into();
                 let reads = union_recorded(
                     request_layout.reads.take(),
-                    cx.entities.reads.end(recording),
+                    end_reads(recording, window, cx),
                 );
                 let rebuild = match (
                     self.view_handle.take(),
@@ -1335,14 +1343,14 @@ impl<V: View> Element for ViewElement<V> {
                 }
                 let paint_start = window.paint_index();
                 if let Some(splice) = prepaint.splice.as_mut() {
-                    let recording = cx.entities.reads.begin();
+                    let recording = begin_reads(window, cx);
                     splice_paint(state, splice, window, cx);
-                    let reads = cx.entities.reads.end(recording);
+                    let reads = end_reads(recording, window, cx);
                     state.reads = state.reads.union(&reads.all);
                     return;
                 }
                 if let Some(element) = prepaint.element.as_mut() {
-                    let recording = cx.entities.reads.begin();
+                    let recording = begin_reads(window, cx);
                     if self.cached_style.is_some() {
                         let refreshing = mem::replace(&mut window.refreshing, true);
                         element.paint(window, cx);
@@ -1350,7 +1358,7 @@ impl<V: View> Element for ViewElement<V> {
                     } else {
                         element.paint(window, cx);
                     }
-                    let reads = cx.entities.reads.end(recording);
+                    let reads = end_reads(recording, window, cx);
                     state.reads = state.reads.union(&reads.all);
                     state.own_reads = state.own_reads.union(&reads.own);
                 } else {

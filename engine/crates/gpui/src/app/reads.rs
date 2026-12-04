@@ -33,7 +33,11 @@ use std::{
     rc::{Rc, Weak},
 };
 
-use crate::EntityId;
+use crate::{EntityId, HitboxId};
+
+/// A hitbox asked whether it's hovered while drawing: whether keyboard input since counted, and
+/// the answer.
+pub(crate) type HoverRead = (HitboxId, bool, bool);
 
 /// What a stretch of drawing read, each with the latest count of changes it was read at, sorted.
 #[derive(Clone, Default)]
@@ -42,6 +46,22 @@ pub(crate) struct Reads {
     pub globals: Rc<[(TypeId, u64)]>,
     /// Each state tracked, with its fingerprint when it was last painted.
     pub states: Rc<[(TrackedState, u64)]>,
+    /// Each hitbox asked whether it's hovered, with its last answer.
+    pub hovers: Rc<[HoverRead]>,
+}
+
+/// The last answer of each hitbox asked.
+fn latest_hovers(items: Vec<HoverRead>) -> Rc<[HoverRead]> {
+    let mut kept: Vec<HoverRead> = Vec::with_capacity(items.len());
+    for item in items.into_iter().rev() {
+        if !kept
+            .iter()
+            .any(|known| known.0 == item.0 && known.1 == item.1)
+        {
+            kept.push(item);
+        }
+    }
+    kept.into()
 }
 
 /// Shared state that can change without an entity, as a scroll handle's.
@@ -96,7 +116,11 @@ fn latest_states(mut items: Vec<(TrackedState, u64)>) -> Rc<[(TrackedState, u64)
 impl Reads {
     /// Everything either read.
     pub fn union(&self, other: &Reads) -> Reads {
-        if other.entities.is_empty() && other.globals.is_empty() && other.states.is_empty() {
+        if other.entities.is_empty()
+            && other.globals.is_empty()
+            && other.states.is_empty()
+            && other.hovers.is_empty()
+        {
             return self.clone();
         }
         Reads {
@@ -121,6 +145,13 @@ impl Reads {
                     .cloned()
                     .collect(),
             ),
+            hovers: latest_hovers(
+                self.hovers
+                    .iter()
+                    .chain(other.hovers.iter())
+                    .copied()
+                    .collect(),
+            ),
         }
     }
 }
@@ -139,6 +170,10 @@ fn latest<K: Copy + Ord>(mut items: Vec<(K, u64)>) -> Rc<[(K, u64)]> {
     });
     items.into()
 }
+
+/// The window's pointer position, modifier keys and caps lock, read while a view was drawn.
+/// Logged as a global, and changed when any of them is.
+pub(crate) struct AmbientInput;
 
 /// A stretch of the log being recorded for a view. See [`ReadLog::begin`].
 #[must_use]
@@ -160,6 +195,7 @@ pub(crate) struct ReadMark {
     entities: usize,
     globals: usize,
     states: usize,
+    hovers: usize,
 }
 
 #[derive(Default)]
@@ -169,6 +205,7 @@ pub(crate) struct ReadLog {
     entities: RefCell<Vec<(EntityId, u64)>>,
     globals: RefCell<Vec<(TypeId, u64)>>,
     states: RefCell<Vec<(TrackedState, u64)>>,
+    hovers: RefCell<Vec<HoverRead>>,
     /// For each recording open, innermost last, the stretches the recordings nested in it took.
     open: RefCell<Vec<Vec<(ReadMark, ReadMark)>>>,
     /// Counts changes. Every change is stamped with the count after it.
@@ -185,6 +222,7 @@ impl ReadLog {
         self.entities.get_mut().clear();
         self.globals.get_mut().clear();
         self.states.get_mut().clear();
+        self.hovers.get_mut().clear();
         self.open.get_mut().clear();
         self.logging.set(true);
     }
@@ -225,6 +263,13 @@ impl ReadLog {
         }
     }
 
+    /// Logs hitboxes asked whether they're hovered.
+    pub fn hovers_read(&self, hovers: impl IntoIterator<Item = HoverRead>) {
+        if self.logging.get() {
+            self.hovers.borrow_mut().extend(hovers);
+        }
+    }
+
     pub fn entity_changed(&mut self, entity: EntityId) {
         self.count += 1;
         self.entity_changes.insert(entity, self.count);
@@ -255,6 +300,7 @@ impl ReadLog {
             entities: self.entities.borrow().len(),
             globals: self.globals.borrow().len(),
             states: self.states.borrow().len(),
+            hovers: self.hovers.borrow().len(),
         }
     }
 
@@ -310,6 +356,7 @@ impl ReadLog {
         let entities = self.entities.borrow();
         let globals = self.globals.borrow();
         let states = self.states.borrow();
+        let hovers = self.hovers.borrow();
         Reads {
             entities: latest(pick(
                 &entities,
@@ -326,6 +373,11 @@ impl ReadLog {
                 (start.states, end.states),
                 skip.iter().map(|(a, b)| (a.states, b.states)),
             )),
+            hovers: latest_hovers(pick(
+                &hovers,
+                (start.hovers, end.hovers),
+                skip.iter().map(|(a, b)| (a.hovers, b.hovers)),
+            )),
         }
     }
 
@@ -337,6 +389,7 @@ impl ReadLog {
                 .extend_from_slice(&reads.entities);
             self.globals.borrow_mut().extend_from_slice(&reads.globals);
             self.states.borrow_mut().extend_from_slice(&reads.states);
+            self.hovers.borrow_mut().extend_from_slice(&reads.hovers);
         }
     }
 
@@ -354,7 +407,12 @@ impl ReadLog {
 
     /// Whether anything in `reads` changed after it was read, for a view inside a view that
     /// was notified when `in_notified`.
-    pub fn changed(&self, reads: &Reads, in_notified: bool) -> bool {
+    pub fn changed(
+        &self,
+        reads: &Reads,
+        in_notified: bool,
+        hovered: &dyn Fn(HitboxId, bool) -> bool,
+    ) -> bool {
         reads.entities.iter().any(|(entity, read_at)| {
             // An entity changed and dropped since is not drawn any more by what read it.
             self.entity_changes
@@ -373,6 +431,10 @@ impl ReadLog {
             .states
             .iter()
             .any(|(state, fingerprint)| state.fingerprint() != Some(*fingerprint))
+            || reads
+                .hovers
+                .iter()
+                .any(|&(hitbox, ignoring_keys, was)| hovered(hitbox, ignoring_keys) != was)
     }
 }
 
@@ -395,12 +457,15 @@ mod tests {
         log.global_read(TypeId::of::<u8>());
         let reads = log.since(mark);
         assert_eq!(reads.entities.len(), 2);
-        assert!(!log.changed(&reads, true));
+        assert!(!log.changed(&reads, true, &|_, _| false));
 
         log.entity_changed(a);
-        assert!(!log.changed(&reads, true), "a was read before the stretch");
+        assert!(
+            !log.changed(&reads, true, &|_, _| false),
+            "a was read before the stretch"
+        );
         log.global_changed(TypeId::of::<u8>());
-        assert!(log.changed(&reads, true));
+        assert!(log.changed(&reads, true, &|_, _| false));
     }
 
     #[test]
@@ -414,12 +479,12 @@ mod tests {
         log.entity_read(view);
         let reads = log.since(mark);
         assert_eq!(reads.entities.len(), 1);
-        assert!(!log.changed(&reads, true));
+        assert!(!log.changed(&reads, true, &|_, _| false));
 
         let both = reads.union(&Reads::default());
-        assert!(!log.changed(&both, true));
+        assert!(!log.changed(&both, true, &|_, _| false));
         log.entity_changed(view);
-        assert!(log.changed(&both, true));
+        assert!(log.changed(&both, true, &|_, _| false));
     }
 
     #[test]
@@ -466,8 +531,8 @@ mod tests {
         log.state_read(state(&value));
         let reads = log.since(mark);
         assert_eq!(reads.states.len(), 1, "the latest of each state is kept");
-        assert!(!log.changed(&reads, true));
+        assert!(!log.changed(&reads, true, &|_, _| false));
         value.0.set(3);
-        assert!(log.changed(&reads, true));
+        assert!(log.changed(&reads, true, &|_, _| false));
     }
 }

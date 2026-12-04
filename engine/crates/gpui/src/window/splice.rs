@@ -216,6 +216,7 @@ impl Window {
                 absolute_offset: deferred_draw.absolute_offset,
                 prepaint_range: deferred_draw.prepaint_range.clone(),
                 paint_range: deferred_draw.paint_range.clone(),
+                reads: deferred_draw.reads.clone(),
             });
         }
     }
@@ -269,6 +270,14 @@ impl Window {
             .as_mut()
             .unwrap()
             .give_back_adopted(since);
+    }
+
+    /// Whether anything last frame's deferred draws in `range` read changed since.
+    pub(crate) fn deferred_changed(&self, range: &Range<PrepaintStateIndex>, cx: &App) -> bool {
+        let in_notified = self.in_notified_view();
+        self.rendered_frame.deferred_draws[range.start.deferred_draws_range(&range.end)]
+            .iter()
+            .any(|draw| self.reads_changed_in(&draw.reads, in_notified, cx))
     }
 
     /// Whether `view` was marked dirty because it was notified, not only because a view in it

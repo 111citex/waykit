@@ -5,12 +5,16 @@
 //! every frame, both must have painted the same shapes and text in the same places, and left the
 //! same hitboxes.
 //!
+//! The page has rows and words that look different hovered, panels in a scroll view, a popup
+//! showing what nothing else reads, and a panel showing where the pointer is.
+//!
 //! Other tests check that what didn't change was drawn from last frame rather than built.
 
 use super::*;
 use crate::{
-    self as gpui, Context, Entity, IntoElement, ParentElement, Render, Styled, TestAppContext,
-    WindowHandle, div, hsla, prelude::*, px,
+    self as gpui, AnyWindowHandle, Context, Entity, IntoElement, ParentElement, Render,
+    ScrollHandle, Styled, TestAppContext, WindowHandle, anchored, deferred, div, hsla, point,
+    prelude::*, px,
 };
 use rand::{Rng as _, SeedableRng as _, rngs::StdRng};
 use std::{cell::Cell, rc::Rc};
@@ -36,6 +40,25 @@ struct Shared {
     count: usize,
 }
 
+/// What only the popup shows.
+struct Note {
+    count: usize,
+}
+
+/// A view in a popup, which reads what nothing else does.
+struct PopupBody {
+    note: Entity<Note>,
+}
+
+impl Render for PopupBody {
+    fn render(&mut self, _w: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let count = self.note.read(cx).count;
+        div()
+            .bg(COLORS[3])
+            .child(text(format!("note {}", "#".repeat(count))))
+    }
+}
+
 /// A view inside a panel.
 struct Badge {
     label: String,
@@ -51,8 +74,10 @@ impl Render for Badge {
 
 /// A view inside the page.
 struct Panel {
+    index: usize,
     shared: Entity<Shared>,
     badge: Entity<Badge>,
+    popup: Option<Entity<PopupBody>>,
     words: Vec<String>,
     color: usize,
     wide: bool,
@@ -60,9 +85,17 @@ struct Panel {
 }
 
 impl Render for Panel {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.renders.set(self.renders.get() + 1);
         let count = self.shared.read(cx).count;
+        // The last panel says where the pointer is, which no entity holds.
+        let side = (self.index == 5).then(|| {
+            if window.mouse_position().x > px(300.) {
+                "pointer right"
+            } else {
+                "pointer left"
+            }
+        });
         div()
             .flex()
             .flex_col()
@@ -72,18 +105,28 @@ impl Render for Panel {
             .bg(COLORS[self.color])
             .child(text(format!("shared {}", "#".repeat(count))))
             .child(self.badge.clone())
+            .children(side.map(|side| text(side.into())))
             .children(self.words.iter().enumerate().map(|(index, word)| {
+                let hovered = COLORS[(self.color + index + 1) % COLORS.len()];
                 div()
                     .id(index)
                     .bg(COLORS[(self.color + index) % COLORS.len()])
+                    .hover_style(move |style| style.bg(hovered))
                     .child(text(word.clone()))
             }))
+            .children(
+                self.popup
+                    .clone()
+                    .map(|body| deferred(anchored().child(body))),
+            )
     }
 }
 
 /// The window's view: rows of its own, and panels that are views of their own.
 struct Page {
     panels: Vec<Entity<Panel>>,
+    note: Entity<Note>,
+    scroll: ScrollHandle,
     rows: Vec<String>,
     renders: Rc<Cell<usize>>,
 }
@@ -97,13 +140,19 @@ impl Render for Page {
             .flex_col()
             .gap_2()
             .children(self.rows.iter().enumerate().map(|(index, row)| {
+                let hovered = COLORS[(index + 2) % COLORS.len()];
                 div()
                     .id(("row", index))
                     .bg(COLORS[index % COLORS.len()])
+                    .hover_style(move |style| style.bg(hovered))
                     .child(text(row.clone()))
             }))
             .child(
                 div()
+                    .id("panels")
+                    .h(px(400.))
+                    .overflow_y_scroll()
+                    .track_scroll(&self.scroll)
                     .flex()
                     .flex_wrap()
                     .gap_2()
@@ -115,6 +164,7 @@ impl Render for Page {
 fn open(cx: &mut TestAppContext) -> WindowHandle<Page> {
     let window = cx.add_window(|_, cx| {
         let shared = cx.new(|_| Shared { count: 0 });
+        let note = cx.new(|_| Note { count: 0 });
         let panels = (0..6)
             .map(|panel| {
                 let badge = cx.new(|_| Badge {
@@ -122,8 +172,10 @@ fn open(cx: &mut TestAppContext) -> WindowHandle<Page> {
                     renders: Rc::default(),
                 });
                 cx.new(|_| Panel {
+                    index: panel,
                     shared: shared.clone(),
                     badge,
+                    popup: None,
                     words: (0..3)
                         .map(|word| format!("panel {panel} word {word}"))
                         .collect(),
@@ -135,6 +187,8 @@ fn open(cx: &mut TestAppContext) -> WindowHandle<Page> {
             .collect();
         Page {
             panels,
+            note,
+            scroll: ScrollHandle::new(),
             rows: (0..4).map(|row| format!("row {row}")).collect(),
             renders: Rc::default(),
         }
@@ -253,12 +307,20 @@ enum Change {
     Nothing { panel: usize },
     /// A badge's label, changed and the badge notified.
     Badge { panel: usize, text: String },
+    /// The pointer moved, and then a panel notified so a frame is drawn either way.
+    Pointer { x: f32, y: f32, panel: usize },
+    /// The panels scrolled, without anything notified, and then another panel notified.
+    Scroll { y: f32, panel: usize },
+    /// A panel's popup shown or hidden, and the panel notified.
+    Popup { panel: usize },
+    /// What only popups show, changed and notified.
+    Note,
 }
 
 impl Change {
     fn random(rng: &mut StdRng) -> Self {
         let panel = rng.random_range(0..6);
-        match rng.random_range(0..7) {
+        match rng.random_range(0..11) {
             0 => Change::Word {
                 panel,
                 word: rng.random_range(0..3),
@@ -278,11 +340,29 @@ impl Change {
                 panel,
                 text: format!("badge {}", rng.random_range(0..1000)),
             },
+            6 => Change::Pointer {
+                x: rng.random_range(0..600) as f32,
+                y: rng.random_range(0..500) as f32,
+                panel,
+            },
+            7 => Change::Scroll {
+                y: rng.random_range(0..120) as f32,
+                panel,
+            },
+            8 => Change::Popup { panel },
+            9 => Change::Note,
             _ => Change::Nothing { panel },
         }
     }
 
     fn apply(&self, window: WindowHandle<Page>, cx: &mut TestAppContext) {
+        if let Change::Pointer { x, y, panel } = *self {
+            cx.update_window(AnyWindowHandle::from(window), |_, window, cx| {
+                window.simulate_mouse_move(point(px(x), px(y)), cx)
+            })
+            .unwrap();
+            return Change::Nothing { panel }.apply(window, cx);
+        }
         window
             .update(cx, |page, _, cx| {
                 let panel = |index: usize| page.panels[index].clone();
@@ -320,6 +400,25 @@ impl Change {
                     Change::Nothing { panel: index } => {
                         panel(index).update(cx, |_, cx| cx.notify())
                     }
+                    Change::Pointer { .. } => unreachable!(),
+                    Change::Scroll { y, panel: index } => {
+                        page.scroll.set_offset(point(px(0.), px(-y)));
+                        panel(index).update(cx, |_, cx| cx.notify())
+                    }
+                    Change::Popup { panel: index } => {
+                        let note = page.note.clone();
+                        panel(index).update(cx, |panel, cx| {
+                            panel.popup = match panel.popup.take() {
+                                Some(_) => None,
+                                None => Some(cx.new(|_| PopupBody { note })),
+                            };
+                            cx.notify();
+                        })
+                    }
+                    Change::Note => page.note.update(cx, |note, cx| {
+                        note.count += 1;
+                        cx.notify();
+                    }),
                     Change::Badge { panel: index, text } => {
                         let badge = panel(index).read(cx).badge.clone();
                         badge.update(cx, |badge, cx| {
@@ -369,6 +468,20 @@ fn draw_both(
             "dispatch lengths {} {}",
             reused.dispatch.len(),
             from_scratch.dispatch.len()
+        );
+    }
+    if reused.quads != from_scratch.quads {
+        let first = reused
+            .quads
+            .iter()
+            .zip(&from_scratch.quads)
+            .position(|(a, b)| a != b);
+        panic!(
+            "quads after {change:?}: {} vs {}, first differing {first:?}: {:?} vs {:?}",
+            reused.quads.len(),
+            from_scratch.quads.len(),
+            first.map(|i| (&reused.quads[i].0, &reused.quads[i].2)),
+            first.map(|i| (&from_scratch.quads[i].0, &from_scratch.quads[i].2)),
         );
     }
     assert_eq!(reused, from_scratch, "after {change:?}");

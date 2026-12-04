@@ -3593,7 +3593,8 @@ impl Interactivity {
         if let Some(handle) = &self.tracked_scroll_handle {
             cx.entities.reads.state_read(handle.tracked_state());
         }
-        self.hovered = hitbox.map(|hitbox| hitbox.is_hovered(window));
+        // Not counted as read: what's drawn differently hovered asks again as it's styled.
+        self.hovered = hitbox.map(|hitbox| hitbox.id.hovered_now(window, false));
         window.with_optional_element_state::<InteractiveElementState, _>(
             global_id,
             |element_state, window| {

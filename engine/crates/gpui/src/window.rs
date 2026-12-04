@@ -949,11 +949,19 @@ impl HitboxId {
     ///
     /// See [`Hitbox::is_hovered`] for details.
     pub fn is_hovered(self, window: &Window) -> bool {
+        let hovered = self.hovered_now(window, false);
+        window.note_hover_read(self, false, hovered);
+        hovered
+    }
+
+    /// Whether it's hovered, ignoring keyboard input since when `ignoring_keys`, without noting
+    /// it read.
+    pub(crate) fn hovered_now(self, window: &Window, ignoring_keys: bool) -> bool {
         // If this hitbox has captured the pointer, it's always considered hovered
         if window.captured_hitbox == Some(self) {
             return true;
         }
-        if window.last_input_was_keyboard() {
+        if !ignoring_keys && window.last_input_was_keyboard() {
             return false;
         }
         self.hit_test(window)
@@ -964,11 +972,9 @@ impl HitboxId {
     ///
     /// See [`HitboxId::is_hovered`] for more details.
     pub(crate) fn is_hovered_ignoring_last_input(self, window: &Window) -> bool {
-        // If this hitbox has captured the pointer, it's always considered hovered
-        if window.captured_hitbox == Some(self) {
-            return true;
-        }
-        self.hit_test(window)
+        let hovered = self.hovered_now(window, true);
+        window.note_hover_read(self, true, hovered);
+        hovered
     }
 
     fn hit_test(self, window: &Window) -> bool {
@@ -1177,6 +1183,8 @@ pub(crate) struct DeferredDraw {
     absolute_offset: Point<Pixels>,
     prepaint_range: Range<PrepaintStateIndex>,
     paint_range: Range<PaintIndex>,
+    /// What it read as it was drawn.
+    reads: crate::app::Reads,
 }
 
 pub(crate) struct Frame {
@@ -1270,6 +1278,11 @@ impl PrepaintStateIndex {
             && range.end.accessed_element_states_index <= end.accessed_element_states_index
             && self.dispatch_tree_index <= range.start.dispatch_tree_index
             && range.end.dispatch_tree_index <= end.dispatch_tree_index
+    }
+
+    /// The deferred draws left from here to `end`.
+    pub(crate) fn deferred_draws_range(&self, end: &Self) -> Range<usize> {
+        self.deferred_draws_index..end.deferred_draws_index
     }
 
     /// How many deferred draws were left from here to `end`.
@@ -1622,6 +1635,13 @@ pub struct Window {
     animating: RefCell<FxHashSet<EntityId>>,
     /// The views dirty for themselves this frame, not only because a view in them is.
     pub(crate) notified_views: FxHashSet<EntityId>,
+    /// Whether the pointer, modifier keys or caps lock were read while drawing, since they were
+    /// last logged. See [`Self::log_ambient_read`].
+    ambient_read: Cell<bool>,
+    /// Hitboxes asked whether they're hovered while drawing, since they were last logged.
+    hover_reads: RefCell<Vec<crate::app::HoverRead>>,
+    /// The pointer, modifier keys and caps lock as the last frame was drawn.
+    drawn_ambient: Option<(Point<Pixels>, Modifiers, Capslock)>,
     /// For each view being built, innermost last, the views drawn in it that keep what they
     /// drew, in the order they were drawn.
     pub(crate) view_children: Vec<Vec<GlobalElementId>>,
@@ -2439,6 +2459,9 @@ impl Window {
             refresh_after_frame: false,
             animating: RefCell::default(),
             notified_views: FxHashSet::default(),
+            ambient_read: Cell::new(false),
+            hover_reads: RefCell::default(),
+            drawn_ambient: None,
             view_children: Vec::new(),
             prebuilt_views: FxHashMap::default(),
             transactions: 0,
@@ -3712,7 +3735,57 @@ impl Window {
 
     /// The position of the mouse relative to the window.
     pub fn mouse_position(&self) -> Point<Pixels> {
+        self.note_ambient_read();
         self.mouse_position
+    }
+
+    /// Notes the pointer, modifier keys or caps lock read, if it's while drawing.
+    fn note_ambient_read(&self) {
+        if !self.invalidator.not_drawing() {
+            self.ambient_read.set(true);
+        }
+    }
+
+    /// Notes a hitbox asked whether it's hovered, if it's while drawing.
+    fn note_hover_read(&self, hitbox: HitboxId, ignoring_keys: bool, hovered: bool) {
+        if !self.invalidator.not_drawing() {
+            self.hover_reads
+                .borrow_mut()
+                .push((hitbox, ignoring_keys, hovered));
+        }
+    }
+
+    /// Logs what was read of the window since this was last called, as the pointer and the
+    /// hitboxes asked whether they're hovered, in the stretch of drawing being recorded.
+    pub(crate) fn log_ambient_read(&self, cx: &App) {
+        if self.ambient_read.take() {
+            cx.entities
+                .reads
+                .global_read(TypeId::of::<crate::app::AmbientInput>());
+        }
+        let mut hovers = self.hover_reads.borrow_mut();
+        if !hovers.is_empty() {
+            cx.entities.reads.hovers_read(hovers.drain(..));
+        }
+    }
+
+    /// Whether anything in `reads` changed since it was read, for the view being drawn.
+    pub(crate) fn reads_changed(&self, reads: &crate::app::Reads, cx: &App) -> bool {
+        self.reads_changed_in(reads, self.in_notified_view(), cx)
+    }
+
+    /// Like [`Self::reads_changed`], for a view inside a view notified when `in_notified`.
+    pub(crate) fn reads_changed_in(
+        &self,
+        reads: &crate::app::Reads,
+        in_notified: bool,
+        cx: &App,
+    ) -> bool {
+        cx.entities
+            .reads
+            .changed(reads, in_notified, &|hitbox, ignoring_keys| {
+                hitbox.hovered_now(self, ignoring_keys)
+            })
     }
 
     /// Captures the pointer for the given hitbox. While captured, all mouse move and mouse up
@@ -3751,6 +3824,7 @@ impl Window {
 
     /// The current state of the keyboard's modifiers
     pub fn modifiers(&self) -> Modifiers {
+        self.note_ambient_read();
         self.modifiers
     }
 
@@ -3766,6 +3840,7 @@ impl Window {
 
     /// The current state of the keyboard's capslock
     pub fn capslock(&self) -> Capslock {
+        self.note_ambient_read();
         self.capslock
     }
 
@@ -3800,6 +3875,16 @@ impl Window {
             focus: self.focus,
         };
         if self.drawn_with.replace(drawn_with) != Some(drawn_with) {
+            self.refreshing = true;
+        }
+        let ambient = (self.mouse_position, self.modifiers, self.capslock);
+        if self.drawn_ambient.replace(ambient) != Some(ambient) {
+            cx.entities
+                .reads
+                .global_changed(TypeId::of::<crate::app::AmbientInput>());
+        }
+        // Nothing is drawn from last frame while something is dragged.
+        if cx.active_drag.is_some() {
             self.refreshing = true;
         }
         self.only_scrolled = !self.invalidator.set_changed(false) && !self.refreshing;
@@ -4333,6 +4418,7 @@ impl Window {
 
                 let prepaint_start = self.prepaint_index();
                 if let Some(mut element) = element {
+                    let recording = cx.entities.reads.begin();
                     self.with_rendered_view(current_view, |window| {
                         window.with_rem_size(Some(rem_size), |window| {
                             window.with_absolute_element_offset(absolute_offset, |window| {
@@ -4342,9 +4428,17 @@ impl Window {
                             });
                         });
                     });
-                    self.next_frame.deferred_draws[deferred_draw_ix].element = Some(element);
+                    self.log_ambient_read(cx);
+                    let reads = cx.entities.reads.end(recording);
+                    let deferred_draw = &mut self.next_frame.deferred_draws[deferred_draw_ix];
+                    deferred_draw.element = Some(element);
+                    deferred_draw.reads = reads.all;
                 } else {
                     self.reuse_prepaint(prepaint_range);
+                    // What it read is still read: the window is drawn again when it changes.
+                    let reads = &self.next_frame.deferred_draws[deferred_draw_ix].reads;
+                    cx.entities
+                        .extend_accessed(reads.entities.iter().map(|(entity, _)| *entity));
                 }
                 let prepaint_end = self.prepaint_index();
                 self.next_frame.deferred_draws[deferred_draw_ix].prepaint_range =
@@ -4384,13 +4478,17 @@ impl Window {
             let paint_start = self.paint_index();
             let content_mask = deferred_draw.content_mask;
             if let Some(element) = deferred_draw.element.as_mut() {
+                let recording = cx.entities.reads.begin();
                 self.with_rendered_view(deferred_draw.current_view, |window| {
                     window.with_content_mask(content_mask, |window| {
                         window.with_rem_size(Some(deferred_draw.rem_size), |window| {
                             element.paint(window, cx);
                         });
                     })
-                })
+                });
+                self.log_ambient_read(cx);
+                let reads = cx.entities.reads.end(recording);
+                deferred_draw.reads = deferred_draw.reads.union(&reads.all);
             } else {
                 self.reuse_paint(deferred_draw.paint_range.clone());
             }
@@ -4494,6 +4592,7 @@ impl Window {
                     absolute_offset: deferred_draw.absolute_offset,
                     prepaint_range: deferred_draw.prepaint_range.clone(),
                     paint_range: deferred_draw.paint_range.clone(),
+                    reads: deferred_draw.reads.clone(),
                 }),
         );
     }
@@ -5456,6 +5555,7 @@ impl Window {
             absolute_offset,
             prepaint_range: PrepaintStateIndex::default()..PrepaintStateIndex::default(),
             paint_range: PaintIndex::default()..PaintIndex::default(),
+            reads: Default::default(),
         });
     }
 

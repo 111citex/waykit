@@ -1,6 +1,8 @@
 //! Colors, and the theme an application is using.
 
+use crate::system::{Places, SystemTheme};
 use gpui::{App, Global, Rgba, Window, rgb, rgba};
+use std::{sync::OnceLock, time::Duration};
 
 /// The colors of an application.
 #[derive(Clone, Debug, PartialEq)]
@@ -56,8 +58,6 @@ pub struct Theme {
     /// A scroll bar's thumb under the pointer, or dragged.
     pub scroll_thumb_active: Rgba,
 }
-
-impl Global for Theme {}
 
 impl Theme {
     /// Dark gray, with Apple's dark grays.
@@ -159,54 +159,133 @@ impl Theme {
 
     /// Has the whole application use this theme from now on.
     pub fn apply(self, cx: &mut App) {
-        cx.set_global(self);
+        cx.set_global(Active {
+            theme: self,
+            follows: None,
+        });
         cx.refresh_windows();
+    }
+
+    /// Has the whole application use the colors of the user's GTK or Qt theme, also when they
+    /// change. That's what it does to begin with, with GTK's.
+    pub fn follow_system(which: SystemTheme, cx: &mut App) {
+        let places = Places::of_user();
+        let mut seen = places.fingerprint();
+        let theme = places.theme(which);
+        let generation = cx
+            .try_global::<Generation>()
+            .map_or(0, |generation| generation.0 + 1);
+        cx.set_global(Generation(generation));
+        cx.set_global(Active {
+            theme,
+            follows: Some(generation),
+        });
+        cx.refresh_windows();
+        cx.spawn(async move |cx| {
+            loop {
+                cx.background_executor().timer(LOOK_EVERY).await;
+                let (places, last) = (places.clone(), seen.clone());
+                let changed = cx
+                    .background_executor()
+                    .spawn(async move {
+                        let now = places.fingerprint();
+                        (now != last).then(|| (now, places.theme(which)))
+                    })
+                    .await;
+                let goes_on = cx.update(|cx| {
+                    let follows = cx
+                        .try_global::<Active>()
+                        .is_some_and(|active| active.follows == Some(generation));
+                    if follows && let Some((now, theme)) = changed {
+                        seen = now;
+                        if cx.theme() != theme {
+                            cx.set_global(Active {
+                                theme,
+                                follows: Some(generation),
+                            });
+                            cx.refresh_windows();
+                        }
+                    }
+                    follows
+                });
+                if !goes_on {
+                    break;
+                }
+            }
+        })
+        .detach();
     }
 }
 
+/// How often the user's settings are looked at for changes.
+const LOOK_EVERY: Duration = Duration::from_secs(1);
+
+struct Active {
+    theme: Theme,
+    /// Which call to follow the system this is of, if any.
+    follows: Option<usize>,
+}
+
+impl Global for Active {}
+
+struct Generation(usize);
+
+impl Global for Generation {}
+
 /// Gets the theme in use.
 pub trait ActiveTheme {
-    /// The theme in use: Meteorite Gray, unless another one was applied.
+    /// The theme in use: the system's, unless another one was applied.
     fn theme(&self) -> Theme;
 }
 
 impl ActiveTheme for App {
     fn theme(&self) -> Theme {
-        self.try_global::<Theme>()
-            .cloned()
-            .unwrap_or_else(Theme::meteorite_gray)
+        static SYSTEM: OnceLock<Theme> = OnceLock::new();
+        self.try_global::<Active>().map_or_else(
+            || {
+                SYSTEM
+                    .get_or_init(|| Places::of_user().theme(SystemTheme::default()))
+                    .clone()
+            },
+            |active| active.theme.clone(),
+        )
     }
 }
 
-/// Has the engine's own parts in `window` use the theme. Call it as the window renders.
-pub fn theme_window(window: &mut Window, cx: &App) {
+/// Has the engine's own parts in `window` use the theme, and follows the system's if no other
+/// one was applied. Call it as the window renders.
+pub fn theme_window(window: &mut Window, cx: &mut App) {
+    if !cx.has_global::<Active>() {
+        Theme::follow_system(SystemTheme::default(), cx);
+    }
     window.set_text_selection_color(cx.theme().selection);
+}
+
+/// How bright a color is to the eye, on `behind` where it's see-through.
+fn luminance(color: Rgba, behind: Rgba) -> f32 {
+    let alpha = color.alpha;
+    let part = |color: f32, behind: f32| {
+        let value = color * alpha + behind * (1. - alpha);
+        if value <= 0.04045 {
+            value / 12.92
+        } else {
+            ((value + 0.055) / 1.055).powf(2.4)
+        }
+    };
+    0.2126 * part(color.red, behind.red)
+        + 0.7152 * part(color.green, behind.green)
+        + 0.0722 * part(color.blue, behind.blue)
+}
+
+/// How well a color can be told from what's behind it, from 1 to 21.
+pub(crate) fn contrast(color: Rgba, behind: Rgba) -> f32 {
+    let (a, b) = (luminance(color, behind), luminance(behind, behind));
+    (a.max(b) + 0.05) / (a.min(b) + 0.05)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    /// How bright a color is to the eye, on `behind` where it's see-through.
-    fn luminance(color: Rgba, behind: Rgba) -> f32 {
-        let alpha = color.alpha;
-        let part = |color: f32, behind: f32| {
-            let value = color * alpha + behind * (1. - alpha);
-            if value <= 0.04045 {
-                value / 12.92
-            } else {
-                ((value + 0.055) / 1.055).powf(2.4)
-            }
-        };
-        0.2126 * part(color.red, behind.red)
-            + 0.7152 * part(color.green, behind.green)
-            + 0.0722 * part(color.blue, behind.blue)
-    }
-
-    fn contrast(color: Rgba, behind: Rgba) -> f32 {
-        let (a, b) = (luminance(color, behind), luminance(behind, behind));
-        (a.max(b) + 0.05) / (a.min(b) + 0.05)
-    }
 
     #[test]
     fn text_can_be_read_in_every_theme() {

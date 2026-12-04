@@ -18,3 +18,7 @@ onest-font = []
 [dependencies]
 gpui = { path = "engine/crates/gpui", package = "gpui-ce" }
 gpui_platform = { path = "engine/crates/gpui_platform", package = "gpui_ce_platform", features = ["wayland"] }
+flate2 = "1"
+
+[dev-dependencies]
+tempfile = "3"

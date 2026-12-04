@@ -5734,8 +5734,10 @@ dependencies = [
 name = "waykit"
 version = "0.0.0"
 dependencies = [
+ "flate2",
  "gpui-ce",
  "gpui_ce_platform",
+ "tempfile",
 ]
 
 [[package]]

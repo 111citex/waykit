@@ -19,6 +19,8 @@ pub fn application() -> Application {
 }
 
 pub mod components;
+mod system;
 pub mod theme;
 
+pub use system::SystemTheme;
 pub use theme::{ActiveTheme, Theme, theme_window};

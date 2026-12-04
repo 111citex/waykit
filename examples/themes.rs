@@ -1,8 +1,8 @@
 //! The themes, and what they look like on what there is so far.
 
 use waykit::{
-    ActiveTheme as _, App, Bounds, Context, IntoElement, Render, ScrollHandle, Theme, Window,
-    WindowBounds, WindowOptions, application,
+    ActiveTheme as _, App, Bounds, Context, IntoElement, Render, ScrollHandle, SystemTheme, Theme,
+    Window, WindowBounds, WindowOptions, application,
     components::{Button, ButtonSize, ButtonStyle},
     div,
     prelude::*,
@@ -204,6 +204,16 @@ impl Render for Themes {
                     .backdrop_blur(px(30.))
                     .border_1()
                     .border_color(theme.separator)
+                    .children(
+                        [
+                            ("System: GTK", SystemTheme::Gtk),
+                            ("System: Qt", SystemTheme::Qt),
+                        ]
+                        .map(|(name, which)| {
+                            Button::new(name, name)
+                                .on_click(move |_, _, cx| Theme::follow_system(which, cx))
+                        }),
+                    )
                     .children(Theme::all().map(|choice| {
                         let name = choice.name;
                         Button::new(name, name)

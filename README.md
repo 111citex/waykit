@@ -40,6 +40,7 @@ default, and fit in with the rest of the desktop. It is built on
 | Area | Feature | State |
 |---|---|---|
 | Rendering | Layout retained between frames | Working |
+| | Rebuilding only the views that changed, automatically (`WAYKIT_VIEW_RETENTION=0` turns it off) | Working |
 | | Dedicated render thread | Working |
 | | Children clipped to rounded corners, including blur (`.clip_to_corners()`) | Working |
 | | Zooming a whole application, and logical or physical pixels | Working |
@@ -99,9 +100,8 @@ long as they do in gpui-ce.
 
 ## Roadmap
 
-1. Rebuilding only the parts of an application that changed, automatically
-2. Component library
-3. A single example application demonstrating every feature
+1. Component library
+2. A single example application demonstrating every feature
 
 Two applications are planned on top of waykit: **Wayplorer**, a file explorer and file picker,
 and **Wayemail**, a Gmail client.
@@ -124,9 +124,9 @@ waykit was fully designed by me, Mohamed A. Every goal and every optimization wa
 by AI. It builds on [gpui-ce](https://github.com/gpui-ce/gpui-ce), and its authors deserve the
 credit for that foundation.
 
-Rebuilding only the parts of an application that changed, which is in progress, follows the design
-of the Retained Mode in [gpui-fast](https://github.com/longbridge/gpui-fast). That is the only part
-of waykit taken from gpui-fast. waykit's other optimizations were developed separately from it.
+Rebuilding only the parts of an application that changed follows the design of the Retained Mode
+in [gpui-fast](https://github.com/longbridge/gpui-fast). That is the only part of waykit taken
+from gpui-fast. waykit's other optimizations were developed separately from it.
 
 ## License
 

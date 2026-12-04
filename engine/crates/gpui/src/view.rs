@@ -2,11 +2,10 @@ use crate::{
     AnyElement, AnyEntity, AnyWeakEntity, App, Bounds, ContentMask, Context, Element, ElementId,
     Entity, EntityId, GlobalElementId, InspectorElementId, IntoElement, LayoutId, PaintIndex,
     Pixels, PrepaintStateIndex, Render, RenderOnce, ResolvedDirection, Style, StyleRefinement,
-    TextStyle, UnicodeBidi, WeakEntity,
+    TextStyle, UnicodeBidi, WeakEntity, app::Reads, window::LayoutPathEntry,
 };
 use crate::{Empty, Window};
 use anyhow::Result;
-use collections::FxHashSet;
 use refineable::Refineable;
 use std::mem;
 use std::{any::TypeId, fmt, ops::Range};
@@ -122,6 +121,10 @@ impl Eq for AnyView {}
 impl View for AnyView {
     fn entity_id(&self) -> Option<EntityId> {
         Some(self.entity.entity_id())
+    }
+
+    fn depends_only_on_reads(&self) -> bool {
+        true
     }
 
     fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
@@ -248,6 +251,14 @@ pub trait View: 'static + Sized {
     /// paths to keep their state separate. Unkeyed parents do not create a separate ID scope.
     fn entity_id(&self) -> Option<EntityId>;
 
+    /// Whether what it renders depends on nothing but the entities and globals it reads, so it
+    /// can be drawn as it was last frame while none of those changed. A view given props by its
+    /// parent depends on them too, and is built whenever its parent is.
+    #[doc(hidden)]
+    fn depends_only_on_reads(&self) -> bool {
+        false
+    }
+
     /// Renders this view into elements. Takes `self` by value, so the view is used up.
     fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement;
 }
@@ -296,6 +307,10 @@ impl<T: RenderOnce> View for T {
 impl<T: Render> View for Entity<T> {
     fn entity_id(&self) -> Option<EntityId> {
         Some(Entity::entity_id(self))
+    }
+
+    fn depends_only_on_reads(&self) -> bool {
+        true
     }
 
     #[inline]
@@ -397,24 +412,93 @@ impl<V: View> IntoElement for ViewElement<V> {
     }
 }
 
+/// What a view drawn in one frame keeps for the next, to be drawn again from it.
 struct ViewElementState {
     prepaint_range: Range<PrepaintStateIndex>,
     paint_range: Range<PaintIndex>,
     cache_key: ViewElementCacheKey,
-    accessed_entities: FxHashSet<EntityId>,
+    /// What it read while it was drawn, the views in it included.
+    reads: Reads,
+    /// The frame its ranges point into.
+    drawn_in: u64,
+    /// Its root's layout node, for a view laid out with the elements around it.
+    layout_root: Option<LayoutId>,
+}
+
+impl ViewElementState {
+    /// Whether it was drawn last frame, and nothing it was drawn from changed since.
+    fn unchanged(&self, entity_id: EntityId, window: &Window, cx: &App) -> bool {
+        self.drawn_in + 1 == window.frames_drawn
+            && !window.refreshing
+            && !window.dirty_views.contains(&entity_id)
+            && !cx.entities.reads.changed(&self.reads)
+    }
+
+    /// Draws it in this frame from what it drew last frame.
+    fn reuse_prepaint(&mut self, window: &mut Window, cx: &mut App) {
+        let start = window.prepaint_index();
+        let states = window.accessed_element_states_len();
+        window.reuse_prepaint(self.prepaint_range.clone());
+        // The views drawn in it last frame were copied along with it: they can still be drawn
+        // again on their own, from where they are now.
+        let (from, frame) = (self.prepaint_range.start.clone(), window.frames_drawn);
+        window.copied_element_states::<Option<ViewElementState>>(
+            states..window.accessed_element_states_len(),
+            |nested| {
+                if let Some(nested) = nested
+                    && nested.drawn_in + 1 == frame
+                {
+                    nested.prepaint_range = nested.prepaint_range.start.moved(&from, &start)
+                        ..nested.prepaint_range.end.moved(&from, &start);
+                    nested.drawn_in = frame;
+                }
+            },
+        );
+        self.prepaint_range = start..window.prepaint_index();
+        self.drawn_in = window.frames_drawn;
+        cx.entities
+            .extend_accessed(self.reads.entities.iter().map(|(entity, _)| *entity));
+        cx.entities.reads.replay(&self.reads);
+    }
+}
+
+fn with_view_state<R>(
+    global_id: &GlobalElementId,
+    window: &mut Window,
+    f: impl FnOnce(&mut Option<ViewElementState>, &mut Window) -> R,
+) -> R {
+    window.with_element_state::<Option<ViewElementState>, _>(global_id, |state, window| {
+        let mut state = state.flatten();
+        let result = f(&mut state, window);
+        (result, state)
+    })
 }
 
 /// The state that a [`ViewElement`] passes from `request_layout` to `prepaint` and `paint`.
 ///
-/// It holds the view's rendered element until prepaint takes it. GPUI also records the entities
-/// read while producing the subtree so the surrounding window can account for those reads when
-/// dispatching invalidations.
+/// It holds the view's rendered element until prepaint takes it, and what rendering it read.
 #[derive(Default)]
 #[doc(hidden)]
 pub struct ViewElementRequestLayoutState {
     element: Option<AnyElement>,
     detached_layout_id: Option<LayoutId>,
-    accessed_entities: FxHashSet<EntityId>,
+    /// What rendering it and asking for its layout read.
+    reads: Reads,
+    /// The layout node of a view drawn from last frame when unchanged, laid out with the
+    /// elements around it.
+    layout_id: Option<LayoutId>,
+    /// Where such a view stands among the elements asking for layout, when its layout was kept
+    /// from last frame without rendering it, to build it again at the nodes it kept.
+    kept_at: Option<LayoutPathEntry>,
+}
+
+/// The state that a [`ViewElement`] passes from `prepaint` to `paint`.
+#[doc(hidden)]
+pub struct ViewElementPrepaintState {
+    /// What it built this frame. `None` when drawn from last frame.
+    element: Option<AnyElement>,
+    /// Whether it keeps what it drew for the next frame.
+    kept: bool,
 }
 
 #[derive(Default)]
@@ -430,11 +514,12 @@ struct ViewElementCacheKey {
     text_style: TextStyle,
     direction: ResolvedDirection,
     unicode_bidi: UnicodeBidi,
+    rem_size: Pixels,
 }
 
 impl<V: View> Element for ViewElement<V> {
     type RequestLayoutState = ViewElementRequestLayoutState;
-    type PrepaintState = Option<AnyElement>;
+    type PrepaintState = ViewElementPrepaintState;
 
     fn moves_with_row(&self) -> bool {
         // A cached view keeps its own records of the frame, which wouldn't follow.
@@ -478,17 +563,17 @@ impl<V: View> Element for ViewElement<V> {
                         ((state.known, state.contribution), state)
                     },
                 );
-                let should_probe =
-                    !known || window.dirty_views.contains(&entity_id) || window.refreshing;
+                let unchanged = with_view_state(global_id.unwrap(), window, |state, window| {
+                    state
+                        .as_ref()
+                        .is_some_and(|state| state.unchanged(entity_id, window, cx))
+                });
 
-                if should_probe {
-                    let ((element, detached_layout_id), accessed_entities) = cx
-                        .detect_accessed_entities(|cx| {
-                            let mut element = render_view(self.view.take().unwrap(), window, cx);
-                            let detached_layout_id = element.request_layout(window, cx);
-
-                            (element, detached_layout_id)
-                        });
+                if !known || !unchanged {
+                    let mark = cx.entities.reads.mark();
+                    let mut element = render_view(self.view.take().unwrap(), window, cx);
+                    let detached_layout_id = element.request_layout(window, cx);
+                    let reads = cx.entities.reads.since(mark);
                     window.set_layout_logical_children(
                         layout_id,
                         std::slice::from_ref(&detached_layout_id),
@@ -499,7 +584,8 @@ impl<V: View> Element for ViewElement<V> {
                         ViewElementRequestLayoutState {
                             element: Some(element),
                             detached_layout_id: Some(detached_layout_id),
-                            accessed_entities,
+                            reads,
+                            ..Default::default()
                         },
                     );
                 }
@@ -507,6 +593,50 @@ impl<V: View> Element for ViewElement<V> {
                 window.set_layout_auto_direction_hint(layout_id, contribution);
 
                 return (layout_id, ViewElementRequestLayoutState::default());
+            }
+
+            // Accessibility trees are built anew every frame, from every element.
+            if let Some(entity_id) = entity_id
+                && window.view_retention
+                && !caching_disabled
+                && !window.a11y.is_active()
+                && self
+                    .view
+                    .as_ref()
+                    .is_some_and(|view| view.depends_only_on_reads())
+            {
+                let kept = with_view_state(global_id.unwrap(), window, |state, window| {
+                    let state = state.as_ref()?;
+                    if !state.unchanged(entity_id, window, cx) {
+                        return None;
+                    }
+                    let root = state.layout_root?;
+                    window.keep_layout_subtree(root).then_some(root)
+                });
+                if let Some(root) = kept {
+                    return (
+                        root,
+                        ViewElementRequestLayoutState {
+                            layout_id: Some(root),
+                            kept_at: window.layout_path_entry(),
+                            ..Default::default()
+                        },
+                    );
+                }
+
+                let mark = cx.entities.reads.mark();
+                let mut element = render_view(self.view.take().unwrap(), window, cx);
+                let layout_id = element.request_layout(window, cx);
+                let reads = cx.entities.reads.since(mark);
+                return (
+                    layout_id,
+                    ViewElementRequestLayoutState {
+                        element: Some(element),
+                        reads,
+                        layout_id: Some(layout_id),
+                        ..Default::default()
+                    },
+                );
             }
 
             let mut element = render_view(self.view.take().unwrap(), window, cx);
@@ -539,93 +669,8 @@ impl<V: View> Element for ViewElement<V> {
         request_layout: &mut Self::RequestLayoutState,
         window: &mut Window,
         cx: &mut App,
-    ) -> Option<AnyElement> {
-        if let Some(entity_id) = self.entity_id {
-            // Stateful path.
-            window.set_view_id(entity_id);
-            window.with_rendered_view(entity_id, |window| {
-                if request_layout.detached_layout_id.is_none()
-                    && let Some(mut element) = request_layout.element.take()
-                {
-                    element.prepaint(window, cx);
-                    return Some(element);
-                }
-
-                window.with_element_state::<ViewElementState, _>(
-                    global_id.unwrap(),
-                    |element_state, window| {
-                        let cache_key = ViewElementCacheKey {
-                            bounds,
-                            content_mask: window.content_mask(),
-                            text_style: window.text_style(),
-                            direction: window.resolved_direction(),
-                            unicode_bidi: window.resolved_unicode_bidi(),
-                        };
-
-                        if request_layout.element.is_none()
-                            && let Some(mut element_state) = element_state
-                            && element_state.cache_key == cache_key
-                            && !window.dirty_views.contains(&entity_id)
-                            && !window.refreshing
-                        {
-                            let prepaint_start = window.prepaint_index();
-                            window.reuse_prepaint(element_state.prepaint_range.clone());
-                            cx.entities
-                                .extend_accessed(&element_state.accessed_entities);
-                            let prepaint_end = window.prepaint_index();
-                            element_state.prepaint_range = prepaint_start..prepaint_end;
-
-                            return (None, element_state);
-                        }
-
-                        let refreshing = mem::replace(&mut window.refreshing, true);
-                        let prepaint_start = window.prepaint_index();
-                        let mut accessed_entities =
-                            mem::take(&mut request_layout.accessed_entities);
-                        let (element, additional_entities) = cx.detect_accessed_entities(|cx| {
-                            let mut element = request_layout.element.take().unwrap_or_else(|| {
-                                render_view(self.view.take().unwrap(), window, cx)
-                            });
-                            element.layout_as_root(bounds.size.into(), window, cx);
-                            element.prepaint_at(bounds.origin, window, cx);
-
-                            element
-                        });
-                        accessed_entities.extend(additional_entities);
-
-                        if let Some(detached_layout_id) = request_layout.detached_layout_id.take() {
-                            let contribution =
-                                window.layout_auto_direction_contribution(detached_layout_id);
-                            window.with_element_state::<ViewDirectionState, _>(
-                                global_id.unwrap(),
-                                |_state, _window| {
-                                    (
-                                        (),
-                                        ViewDirectionState {
-                                            known: true,
-                                            contribution,
-                                        },
-                                    )
-                                },
-                            );
-                        }
-
-                        let prepaint_end = window.prepaint_index();
-                        window.refreshing = refreshing;
-
-                        (
-                            Some(element),
-                            ViewElementState {
-                                accessed_entities,
-                                prepaint_range: prepaint_start..prepaint_end,
-                                paint_range: PaintIndex::default()..PaintIndex::default(),
-                                cache_key,
-                            },
-                        )
-                    },
-                )
-            })
-        } else {
+    ) -> ViewElementPrepaintState {
+        let Some(entity_id) = self.entity_id else {
             // Stateless path: just prepaint the element.
             window.with_id(
                 ElementId::Name(std::any::type_name::<V>().into()),
@@ -637,8 +682,127 @@ impl<V: View> Element for ViewElement<V> {
                         .prepaint(window, cx);
                 },
             );
-            Some(request_layout.element.take().unwrap())
-        }
+            return ViewElementPrepaintState {
+                element: request_layout.element.take(),
+                kept: false,
+            };
+        };
+
+        window.set_view_id(entity_id);
+        window.with_rendered_view(entity_id, |window| {
+            let cached = self.cached_style.is_some();
+            if !cached
+                && request_layout.layout_id.is_none()
+                && let Some(mut element) = request_layout.element.take()
+            {
+                // Built every frame.
+                element.prepaint(window, cx);
+                return ViewElementPrepaintState {
+                    element: Some(element),
+                    kept: false,
+                };
+            }
+
+            with_view_state(global_id.unwrap(), window, |state, window| {
+                let cache_key = ViewElementCacheKey {
+                    bounds,
+                    content_mask: window.content_mask(),
+                    text_style: window.text_style(),
+                    direction: window.resolved_direction(),
+                    unicode_bidi: window.resolved_unicode_bidi(),
+                    rem_size: window.rem_size(),
+                };
+
+                if request_layout.element.is_none()
+                    && let Some(state) = state.as_mut()
+                    && state.cache_key == cache_key
+                    && state.unchanged(entity_id, window, cx)
+                {
+                    state.reuse_prepaint(window, cx);
+                    return ViewElementPrepaintState {
+                        element: None,
+                        kept: true,
+                    };
+                }
+
+                let prepaint_start = window.prepaint_index();
+                let mark = cx.entities.reads.mark();
+                let mut layout_root = request_layout.layout_id;
+                let element = if cached {
+                    let refreshing = mem::replace(&mut window.refreshing, true);
+                    let mut element = request_layout
+                        .element
+                        .take()
+                        .unwrap_or_else(|| render_view(self.view.take().unwrap(), window, cx));
+                    element.layout_as_root(bounds.size.into(), window, cx);
+                    element.prepaint_at(bounds.origin, window, cx);
+
+                    if let Some(detached_layout_id) = request_layout.detached_layout_id.take() {
+                        let contribution =
+                            window.layout_auto_direction_contribution(detached_layout_id);
+                        window.with_element_state::<ViewDirectionState, _>(
+                            global_id.unwrap(),
+                            |_state, _window| {
+                                (
+                                    (),
+                                    ViewDirectionState {
+                                        known: true,
+                                        contribution,
+                                    },
+                                )
+                            },
+                        );
+                    }
+                    window.refreshing = refreshing;
+                    element
+                } else if let Some(mut element) = request_layout.element.take() {
+                    // Built this frame, laid out with the elements around it.
+                    element.prepaint(window, cx);
+                    element
+                } else {
+                    // Its layout was kept, but it isn't drawn as it was: built again, at the
+                    // nodes it kept, which were laid out where it is now.
+                    let changes = window.layout_changes();
+                    let mut element = render_view(self.view.take().unwrap(), window, cx);
+                    let layout_id = match request_layout.kept_at.take() {
+                        Some(entry) => window
+                            .with_layout_path_entry(entry, |window| {
+                                element.request_layout(window, cx)
+                            }),
+                        None => element.request_layout(window, cx),
+                    };
+                    window.settle_adopted_layout(cx);
+                    if Some(layout_id) != layout_root || window.layout_changes() != changes {
+                        // Something it was built from wasn't recorded, and its layout changed
+                        // with it. Everything is built again next frame.
+                        log::debug!(
+                            "{} asked for another layout than it kept",
+                            std::any::type_name::<V>()
+                        );
+                        window.refresh_after_frame = true;
+                        layout_root = None;
+                    }
+                    element.prepaint(window, cx);
+                    element
+                };
+                let reads = request_layout
+                    .reads
+                    .union(&cx.entities.reads.since(mark));
+
+                *state = Some(ViewElementState {
+                    prepaint_range: prepaint_start..window.prepaint_index(),
+                    paint_range: PaintIndex::default()..PaintIndex::default(),
+                    cache_key,
+                    reads,
+                    drawn_in: window.frames_drawn,
+                    layout_root: if cached { None } else { layout_root },
+                });
+                ViewElementPrepaintState {
+                    element: Some(element),
+                    kept: true,
+                }
+            })
+        })
     }
 
     fn paint(
@@ -647,49 +811,58 @@ impl<V: View> Element for ViewElement<V> {
         _inspector_id: Option<&InspectorElementId>,
         _bounds: Bounds<Pixels>,
         _request_layout: &mut Self::RequestLayoutState,
-        element: &mut Self::PrepaintState,
+        prepaint: &mut Self::PrepaintState,
         window: &mut Window,
         cx: &mut App,
     ) {
-        if let Some(entity_id) = self.entity_id {
-            // Stateful path.
-            window.with_rendered_view(entity_id, |window| {
-                let caching_disabled = window.is_inspector_picking(cx);
-                if self.cached_style.is_some() && !caching_disabled {
-                    window.with_element_state::<ViewElementState, _>(
-                        global_id.unwrap(),
-                        |element_state, window| {
-                            let mut element_state = element_state.unwrap();
-
-                            let paint_start = window.paint_index();
-
-                            if let Some(element) = element {
-                                let refreshing = mem::replace(&mut window.refreshing, true);
-                                element.paint(window, cx);
-                                window.refreshing = refreshing;
-                            } else {
-                                window.reuse_paint(element_state.paint_range.clone());
-                            }
-
-                            let paint_end = window.paint_index();
-                            element_state.paint_range = paint_start..paint_end;
-
-                            ((), element_state)
-                        },
-                    )
-                } else {
-                    element.as_mut().unwrap().paint(window, cx);
-                }
-            });
-        } else {
+        let Some(entity_id) = self.entity_id else {
             // Stateless path: just paint the element.
             window.with_id(
                 ElementId::Name(std::any::type_name::<V>().into()),
                 |window| {
-                    element.as_mut().unwrap().paint(window, cx);
+                    prepaint.element.as_mut().unwrap().paint(window, cx);
                 },
             );
-        }
+            return;
+        };
+
+        window.with_rendered_view(entity_id, |window| {
+            if !prepaint.kept {
+                prepaint.element.as_mut().unwrap().paint(window, cx);
+                return;
+            }
+            with_view_state(global_id.unwrap(), window, |state, window| {
+                let state = state
+                    .as_mut()
+                    .expect("a view keeps its state from prepaint to paint");
+                let paint_start = window.paint_index();
+                if let Some(element) = prepaint.element.as_mut() {
+                    let mark = cx.entities.reads.mark();
+                    if self.cached_style.is_some() {
+                        let refreshing = mem::replace(&mut window.refreshing, true);
+                        element.paint(window, cx);
+                        window.refreshing = refreshing;
+                    } else {
+                        element.paint(window, cx);
+                    }
+                    state.reads = state.reads.union(&cx.entities.reads.since(mark));
+                } else {
+                    let states = window.accessed_element_states_len();
+                    window.reuse_paint(state.paint_range.clone());
+                    let from = state.paint_range.start.clone();
+                    window.copied_element_states::<Option<ViewElementState>>(
+                        states..window.accessed_element_states_len(),
+                        |nested| {
+                            if let Some(nested) = nested {
+                                nested.paint_range = nested.paint_range.start.moved(&from, &paint_start)
+                                    ..nested.paint_range.end.moved(&from, &paint_start);
+                            }
+                        },
+                    );
+                }
+                state.paint_range = paint_start..window.paint_index();
+            });
+        });
     }
 }
 

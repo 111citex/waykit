@@ -47,6 +47,8 @@ mod async_context;
 mod bench_context;
 mod context;
 mod entity_map;
+mod reads;
+pub(crate) use reads::{Fingerprint, Reads, TrackedState, fingerprint_of};
 #[cfg(any(test, feature = "test-support"))]
 mod headless_app_context;
 #[cfg(any(test, feature = "test-support"))]
@@ -1408,22 +1410,6 @@ impl App {
         })
     }
 
-    pub(crate) fn detect_accessed_entities<R>(
-        &mut self,
-        callback: impl FnOnce(&mut App) -> R,
-    ) -> (R, FxHashSet<EntityId>) {
-        let accessed_entities_start = self.entities.accessed_entities.get_mut().clone();
-        let result = callback(self);
-        let entities_accessed_in_callback = self
-            .entities
-            .accessed_entities
-            .get_mut()
-            .difference(&accessed_entities_start)
-            .copied()
-            .collect::<FxHashSet<EntityId>>();
-        (result, entities_accessed_in_callback)
-    }
-
     pub(crate) fn record_entities_accessed(
         &mut self,
         window_handle: AnyWindowHandle,
@@ -2511,6 +2497,7 @@ impl App {
 
     /// Returns whether a global of type `G` has been set.
     pub fn has_global<G: Global>(&self) -> bool {
+        self.entities.reads.global_read(TypeId::of::<G>());
         self.globals_by_type.contains_key(&TypeId::of::<G>())
     }
 
@@ -2522,6 +2509,7 @@ impl App {
     /// global may be missing.
     #[track_caller]
     pub fn global<G: Global>(&self) -> &G {
+        self.entities.reads.global_read(TypeId::of::<G>());
         self.globals_by_type
             .get(&TypeId::of::<G>())
             .map(|any_state| any_state.downcast_ref::<G>().unwrap())
@@ -2530,6 +2518,7 @@ impl App {
 
     /// Returns the global of type `G`, or `None` if it has not been set.
     pub fn try_global<G: Global>(&self) -> Option<&G> {
+        self.entities.reads.global_read(TypeId::of::<G>());
         self.globals_by_type
             .get(&TypeId::of::<G>())
             .map(|any_state| any_state.downcast_ref::<G>().unwrap())
@@ -2548,6 +2537,8 @@ impl App {
     #[track_caller]
     pub fn global_mut<G: Global>(&mut self) -> &mut G {
         let global_type = TypeId::of::<G>();
+        self.entities.reads.global_changed(global_type);
+        self.entities.reads.global_read(global_type);
         self.push_effect(Effect::NotifyGlobalObservers { global_type });
         self.globals_by_type
             .get_mut(&global_type)
@@ -2560,6 +2551,8 @@ impl App {
     /// Like [`App::global_mut`], this notifies global observers.
     pub fn default_global<G: Global + Default>(&mut self) -> &mut G {
         let global_type = TypeId::of::<G>();
+        self.entities.reads.global_changed(global_type);
+        self.entities.reads.global_read(global_type);
         self.push_effect(Effect::NotifyGlobalObservers { global_type });
         self.globals_by_type
             .entry(global_type)
@@ -2587,6 +2580,8 @@ impl App {
     /// ```
     pub fn set_global<G: Global>(&mut self, global: G) {
         let global_type = TypeId::of::<G>();
+        self.entities.reads.global_changed(global_type);
+        self.entities.reads.global_read(global_type);
         self.push_effect(Effect::NotifyGlobalObservers { global_type });
         self.globals_by_type.insert(global_type, Box::new(global));
     }
@@ -2606,6 +2601,8 @@ impl App {
     /// Panics if no global of type `G` has been set.
     pub fn remove_global<G: Global>(&mut self) -> G {
         let global_type = TypeId::of::<G>();
+        self.entities.reads.global_changed(global_type);
+        self.entities.reads.global_read(global_type);
         self.push_effect(Effect::NotifyGlobalObservers { global_type });
         *self
             .globals_by_type
@@ -2669,6 +2666,8 @@ impl App {
     /// Restore the global of the given type after it is moved to the stack.
     pub(crate) fn end_global_lease<G: Global>(&mut self, lease: GlobalLease<G>) {
         let global_type = TypeId::of::<G>();
+        self.entities.reads.global_changed(global_type);
+        self.entities.reads.global_read(global_type);
 
         self.push_effect(Effect::NotifyGlobalObservers { global_type });
         self.globals_by_type.insert(global_type, lease.global);
@@ -3499,6 +3498,7 @@ impl AppContext for App {
     }
 
     fn notify(&mut self, entity_id: EntityId) {
+        self.entities.reads.entity_changed(entity_id);
         let window_invalidators = mem::take(
             self.window_invalidators_by_entity
                 .entry(entity_id)

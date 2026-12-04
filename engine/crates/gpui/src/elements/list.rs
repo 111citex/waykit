@@ -142,8 +142,42 @@ impl WeakListState {
     }
 }
 
+impl crate::app::Fingerprint for RefCell<StateInner> {
+    fn fingerprint(&self) -> Option<u64> {
+        let state = self.try_borrow().ok()?;
+        let summary = state.items.summary();
+        Some(crate::app::fingerprint_of((
+            (
+                summary.count,
+                summary.rendered_count,
+                summary.unrendered_count,
+                f32::from(summary.height).to_bits(),
+                summary.has_unknown_height,
+            ),
+            state
+                .logical_scroll_top
+                .map(|top| (top.item_ix, f32::from(top.offset_in_item).to_bits())),
+            state.alignment == ListAlignment::Top,
+            state.reset,
+            state.pending_scroll.is_some(),
+            match state.follow_state {
+                FollowState::Normal => 0,
+                FollowState::Tail { is_following } => 1 + is_following as u8,
+            },
+            std::mem::discriminant(&state.measuring_behavior),
+            matches!(state.measuring_behavior, ListMeasuringBehavior::Measure(true)),
+        )))
+    }
+}
+
 /// For [`SmoothScroll`].
 impl ListState {
+    /// What a view drawn from last frame checks to see whether this list changed since, as when
+    /// rows are added or it's asked to scroll.
+    pub(crate) fn tracked_state(&self) -> crate::app::TrackedState {
+        crate::app::TrackedState::new(&self.0)
+    }
+
     fn downgrade(&self) -> WeakListState {
         WeakListState(Rc::downgrade(&self.0))
     }
@@ -2227,6 +2261,7 @@ impl Element for List {
         window: &mut Window,
         cx: &mut App,
     ) {
+        cx.entities.reads.state_read(self.state.tracked_state());
         let current_view = window.current_view();
 
         // Register the scroll listener before painting children so that, in

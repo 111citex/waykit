@@ -3590,6 +3590,9 @@ impl Interactivity {
         cx: &mut App,
         f: impl FnOnce(&Style, &mut Window, &mut App),
     ) {
+        if let Some(handle) = &self.tracked_scroll_handle {
+            cx.entities.reads.state_read(handle.tracked_state());
+        }
         self.hovered = hitbox.map(|hitbox| hitbox.is_hovered(window));
         window.with_optional_element_state::<InteractiveElementState, _>(
             global_id,
@@ -5440,6 +5443,21 @@ impl ScrollAnchor {
     }
 }
 
+impl crate::app::Fingerprint for RefCell<ScrollHandleState> {
+    fn fingerprint(&self) -> Option<u64> {
+        let state = self.try_borrow().ok()?;
+        let offset = *state.offset.try_borrow().ok()?;
+        Some(crate::app::fingerprint_of((
+            f32::from(offset.x).to_bits(),
+            f32::from(offset.y).to_bits(),
+            state.scroll_to_bottom,
+            state
+                .active_item
+                .map(|item| (item.index, matches!(item.strategy, ScrollStrategy::Top))),
+        )))
+    }
+}
+
 #[derive(Default, Debug)]
 struct ScrollHandleState {
     offset: Rc<RefCell<Point<Pixels>>>,
@@ -5489,6 +5507,12 @@ impl Default for ScrollHandle {
 }
 
 impl ScrollHandle {
+    /// What a view drawn from last frame checks to see whether this handle changed since, as
+    /// when it's asked to scroll somewhere.
+    pub(crate) fn tracked_state(&self) -> crate::app::TrackedState {
+        crate::app::TrackedState::new(&self.0)
+    }
+
     pub(crate) fn smooth_scroll(&self) -> Option<Rc<SmoothScroll>> {
         self.0.borrow().smooth_scroll.as_ref()?.upgrade()
     }

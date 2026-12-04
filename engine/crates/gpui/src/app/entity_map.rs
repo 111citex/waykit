@@ -62,6 +62,8 @@ impl Display for EntityId {
 pub(crate) struct EntityMap {
     entities: SecondaryMap<EntityId, Box<dyn Any>>,
     pub accessed_entities: RefCell<FxHashSet<EntityId>>,
+    /// What views read while drawn, and when entities and globals last changed.
+    pub(crate) reads: super::reads::ReadLog,
     ref_counts: Arc<RwLock<EntityRefCounts>>,
 }
 
@@ -78,6 +80,7 @@ impl EntityMap {
         Self {
             entities: SecondaryMap::new(),
             accessed_entities: RefCell::new(FxHashSet::default()),
+            reads: Default::default(),
             ref_counts: Arc::new(RwLock::new(EntityRefCounts {
                 counts: SlotMap::with_key(),
                 dropped_entity_ids: Vec::new(),
@@ -141,6 +144,9 @@ impl EntityMap {
         self.assert_valid_context(pointer);
         let mut accessed_entities = self.accessed_entities.get_mut();
         accessed_entities.insert(pointer.entity_id);
+        // Changed, then read: what it writes as it is built is no change to itself.
+        self.reads.entity_changed(pointer.entity_id);
+        self.reads.entity_read(pointer.entity_id);
 
         let entity = Some(
             self.entities
@@ -163,6 +169,7 @@ impl EntityMap {
         self.assert_valid_context(entity);
         let mut accessed_entities = self.accessed_entities.borrow_mut();
         accessed_entities.insert(entity.entity_id);
+        self.reads.entity_read(entity.entity_id);
 
         self.entities
             .get(entity.entity_id)
@@ -177,10 +184,8 @@ impl EntityMap {
         );
     }
 
-    pub fn extend_accessed(&mut self, entities: &FxHashSet<EntityId>) {
-        self.accessed_entities
-            .get_mut()
-            .extend(entities.iter().copied());
+    pub fn extend_accessed(&mut self, entities: impl IntoIterator<Item = EntityId>) {
+        self.accessed_entities.get_mut().extend(entities);
     }
 
     pub fn clear_accessed(&mut self) {
@@ -201,6 +206,7 @@ impl EntityMap {
                     "dropped an entity that was referenced"
                 );
                 accessed_entities.remove(&entity_id);
+                self.reads.entity_dropped(entity_id);
                 // If the EntityId was allocated with `Context::reserve`,
                 // the entity may not have been inserted.
                 Some((entity_id, self.entities.remove(entity_id)?))

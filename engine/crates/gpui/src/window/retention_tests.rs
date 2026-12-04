@@ -4,6 +4,8 @@
 //! would. The other is refreshed before every frame, so it draws every view from scratch. After
 //! every frame, both must have painted the same shapes and text in the same places, and left the
 //! same hitboxes.
+//!
+//! Other tests check that what didn't change was drawn from last frame rather than built.
 
 use super::*;
 use crate::{
@@ -11,6 +13,7 @@ use crate::{
     WindowHandle, div, hsla, prelude::*, px,
 };
 use rand::{Rng as _, SeedableRng as _, rngs::StdRng};
+use std::{cell::Cell, rc::Rc};
 
 const COLORS: [Hsla; 4] = [
     hsla(0.0, 0.0, 0.2, 1.0),
@@ -19,21 +22,46 @@ const COLORS: [Hsla; 4] = [
     hsla(0.0, 0.8, 0.6, 0.5),
 ];
 
+/// Text, and a bar as wide as the text is long, since tests may not draw glyphs: text drawn
+/// from a stale frame shows in the bar.
+fn text(text: String) -> impl IntoElement {
+    let width = text.len() as f32 * 3.;
+    div()
+        .child(div().h(px(2.)).w(px(width)).bg(COLORS[2]))
+        .child(text)
+}
+
 /// Data several panels show, without being views themselves.
 struct Shared {
     count: usize,
 }
 
+/// A view inside a panel.
+struct Badge {
+    label: String,
+    renders: Rc<Cell<usize>>,
+}
+
+impl Render for Badge {
+    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        self.renders.set(self.renders.get() + 1);
+        div().bg(COLORS[1]).child(text(self.label.clone()))
+    }
+}
+
 /// A view inside the page.
 struct Panel {
     shared: Entity<Shared>,
+    badge: Entity<Badge>,
     words: Vec<String>,
     color: usize,
     wide: bool,
+    renders: Rc<Cell<usize>>,
 }
 
 impl Render for Panel {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.renders.set(self.renders.get() + 1);
         let count = self.shared.read(cx).count;
         div()
             .flex()
@@ -42,13 +70,13 @@ impl Render for Panel {
             .p_2()
             .w(px(if self.wide { 220. } else { 160. }))
             .bg(COLORS[self.color])
-            .child(format!("shared {count}"))
+            .child(text(format!("shared {}", "#".repeat(count))))
+            .child(self.badge.clone())
             .children(self.words.iter().enumerate().map(|(index, word)| {
                 div()
                     .id(index)
-                    .h(px(14.))
                     .bg(COLORS[(self.color + index) % COLORS.len()])
-                    .child(word.clone())
+                    .child(text(word.clone()))
             }))
     }
 }
@@ -69,9 +97,8 @@ impl Render for Page {
             .children(self.rows.iter().enumerate().map(|(index, row)| {
                 div()
                     .id(("row", index))
-                    .h(px(16.))
                     .bg(COLORS[index % COLORS.len()])
-                    .child(row.clone())
+                    .child(text(row.clone()))
             }))
             .child(
                 div()
@@ -88,11 +115,17 @@ fn open(cx: &mut TestAppContext) -> WindowHandle<Page> {
         let shared = cx.new(|_| Shared { count: 0 });
         let panels = (0..6)
             .map(|panel| {
+                let badge = cx.new(|_| Badge {
+                    label: format!("badge {panel}"),
+                    renders: Rc::default(),
+                });
                 cx.new(|_| Panel {
                     shared: shared.clone(),
+                    badge,
                     words: (0..3).map(|word| format!("panel {panel} word {word}")).collect(),
                     color: panel % COLORS.len(),
                     wide: panel % 2 == 0,
+                    renders: Rc::default(),
                 })
             })
             .collect();
@@ -109,7 +142,9 @@ fn open(cx: &mut TestAppContext) -> WindowHandle<Page> {
 #[derive(Debug, PartialEq)]
 struct Painted {
     quads: Vec<(Bounds<ScaledPixels>, ContentMask<ScaledPixels>, Background)>,
-    text: Vec<(Bounds<ScaledPixels>, ContentMask<ScaledPixels>)>,
+    /// Each glyph's place, and the glyph: the same atlas tile is the same glyph.
+    text: Vec<(Bounds<ScaledPixels>, ContentMask<ScaledPixels>, AtlasTile)>,
+
     hitboxes: Vec<Bounds<Pixels>>,
 }
 
@@ -120,13 +155,10 @@ fn painted(window: &Window) -> Painted {
     let mut text: Vec<_> = scene
         .monochrome_sprites
         .iter()
-        .map(|sprite| (sprite.order, sprite.bounds, sprite.content_mask))
-        .chain(
-            scene
-                .subpixel_sprites
-                .iter()
-                .map(|sprite| (sprite.order, sprite.bounds, sprite.content_mask)),
-        )
+        .map(|sprite| (sprite.order, sprite.bounds, sprite.content_mask, sprite.tile.clone()))
+        .chain(scene.subpixel_sprites.iter().map(|sprite| {
+            (sprite.order, sprite.bounds, sprite.content_mask, sprite.tile.clone())
+        }))
         .collect();
     text.sort_by_key(|(order, ..)| *order);
     Painted {
@@ -136,7 +168,7 @@ fn painted(window: &Window) -> Painted {
             .collect(),
         text: text
             .into_iter()
-            .map(|(_, bounds, mask)| (bounds, mask))
+            .map(|(_, bounds, mask, tile)| (bounds, mask, tile))
             .collect(),
         hitboxes: window
             .rendered_frame
@@ -162,12 +194,14 @@ enum Change {
     Row { row: usize, text: String },
     /// A panel notified with nothing changed.
     Nothing { panel: usize },
+    /// A badge's label, changed and the badge notified.
+    Badge { panel: usize, text: String },
 }
 
 impl Change {
     fn random(rng: &mut StdRng) -> Self {
         let panel = rng.random_range(0..6);
-        match rng.random_range(0..6) {
+        match rng.random_range(0..7) {
             0 => Change::Word {
                 panel,
                 word: rng.random_range(0..3),
@@ -182,6 +216,10 @@ impl Change {
             4 => Change::Row {
                 row: rng.random_range(0..4),
                 text: "x".repeat(rng.random_range(1..30)),
+            },
+            5 => Change::Badge {
+                panel,
+                text: format!("badge {}", rng.random_range(0..1000)),
             },
             _ => Change::Nothing { panel },
         }
@@ -222,6 +260,13 @@ impl Change {
                     Change::Nothing { panel: index } => {
                         panel(index).update(cx, |_, cx| cx.notify())
                     }
+                    Change::Badge { panel: index, text } => {
+                        let badge = panel(index).read(cx).badge.clone();
+                        badge.update(cx, |badge, cx| {
+                            badge.label = text;
+                            cx.notify();
+                        })
+                    }
                 }
             })
             .unwrap();
@@ -259,4 +304,94 @@ fn random_changes_draw_what_drawing_from_scratch_draws(cx: &mut TestAppContext) 
             draw_both(reusing, fresh, &change, cx);
         }
     }
+}
+
+/// How many times each panel, then each badge, was rendered.
+fn renders(window: WindowHandle<Page>, cx: &mut TestAppContext) -> (Vec<usize>, Vec<usize>) {
+    window
+        .update(cx, |page, _, cx| {
+            page.panels
+                .iter()
+                .map(|panel| {
+                    let panel = panel.read(cx);
+                    (panel.renders.get(), panel.badge.read(cx).renders.get())
+                })
+                .unzip()
+        })
+        .unwrap()
+}
+
+#[gpui::test]
+fn views_that_did_not_change_are_not_built_again(cx: &mut TestAppContext) {
+    let window = open(cx);
+    let before = renders(window, cx);
+
+    // The page is built again to reach panel 2, but only panel 2 is.
+    Change::Color { panel: 2, color: 3 }.apply(window, cx);
+    cx.run_until_parked();
+    let (panels, badges) = renders(window, cx);
+    let built = |now: &[usize], then: &[usize]| -> Vec<usize> {
+        now.iter().zip(then).map(|(now, then)| now - then).collect()
+    };
+    assert_eq!(built(&panels, &before.0), [0, 0, 1, 0, 0, 0]);
+    assert_eq!(built(&badges, &before.1), [0, 0, 0, 0, 0, 0]);
+
+    // Only badge 4 is, inside panel 4 drawn around it... once splicing lands. Until then,
+    // panel 4 is built again to reach it, and nothing else.
+    let before = renders(window, cx);
+    Change::Badge {
+        panel: 4,
+        text: "new".into(),
+    }
+    .apply(window, cx);
+    cx.run_until_parked();
+    let (panels, badges) = renders(window, cx);
+    assert_eq!(built(&panels, &before.0), [0, 0, 0, 0, 1, 0]);
+    assert_eq!(built(&badges, &before.1), [0, 0, 0, 0, 1, 0]);
+
+    // The data every panel shows changed: every panel is built again, their badges aren't.
+    let before = renders(window, cx);
+    Change::Shared.apply(window, cx);
+    cx.run_until_parked();
+    let (panels, badges) = renders(window, cx);
+    assert_eq!(built(&panels, &before.0), [1; 6]);
+    assert_eq!(built(&badges, &before.1), [0; 6]);
+
+    // Views that moved are built again where they are now.
+    let before = renders(window, cx);
+    Change::Width { panel: 0 }.apply(window, cx);
+    cx.run_until_parked();
+    let (panels, _) = renders(window, cx);
+    let moved = built(&panels, &before.0);
+    assert_eq!(moved[..2], [1, 1], "panel 1 moved over: {moved:?}");
+
+    // A page reused whole, then built again, still reuses the panels inside it.
+    cx.update_window(window.into(), |_, window, cx| window.draw(cx).clear(cx))
+        .unwrap();
+    let before = renders(window, cx);
+    Change::Row {
+        row: 1,
+        text: "x".into(),
+    }
+    .apply(window, cx);
+    cx.run_until_parked();
+    let (panels, badges) = renders(window, cx);
+    assert_eq!(built(&panels, &before.0), [0; 6]);
+    assert_eq!(built(&badges, &before.1), [0; 6]);
+}
+
+#[gpui::test]
+fn turned_off_every_view_is_built_again(cx: &mut TestAppContext) {
+    let window = open(cx);
+    window
+        .update(cx, |_, window, _| window.view_retention = false)
+        .unwrap();
+    let before = renders(window, cx);
+    Change::Color { panel: 2, color: 3 }.apply(window, cx);
+    cx.run_until_parked();
+    let (panels, badges) = renders(window, cx);
+    let built: Vec<_> = panels.iter().zip(&before.0).map(|(a, b)| a - b).collect();
+    assert_eq!(built, [1; 6]);
+    let built: Vec<_> = badges.iter().zip(&before.1).map(|(a, b)| a - b).collect();
+    assert_eq!(built, [1; 6]);
 }

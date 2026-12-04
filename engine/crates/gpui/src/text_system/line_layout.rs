@@ -1108,6 +1108,20 @@ pub(crate) struct LineLayoutIndex {
     inline_layouts_index: usize,
 }
 
+impl LineLayoutIndex {
+    /// Where this index, within a stretch of last frame that began at `from`, is in the copy
+    /// of that stretch that begins at `to`.
+    pub(crate) fn moved(&self, from: &Self, to: &Self) -> Self {
+        Self {
+            lines_index: self.lines_index - from.lines_index + to.lines_index,
+            shaped_texts_index: self.shaped_texts_index - from.shaped_texts_index
+                + to.shaped_texts_index,
+            inline_layouts_index: self.inline_layouts_index - from.inline_layouts_index
+                + to.inline_layouts_index,
+        }
+    }
+}
+
 impl LineLayoutCache {
     pub fn new(platform_text_system: Arc<dyn PlatformTextSystem>) -> Self {
         let font_generation = platform_text_system.font_generation();

@@ -48,6 +48,15 @@ impl LayoutDirectionHandle {
     }
 }
 
+/// What was recorded for nodes as they were asked for, by node.
+#[derive(Default)]
+struct NodeRecords {
+    vertical_alignments: FxHashMap<LayoutId, VerticalAlign>,
+    inline_content: FxHashMap<LayoutId, Arc<InlineContent>>,
+    display_and_position: FxHashMap<LayoutId, (Display, Position)>,
+    directions: FxHashMap<LayoutId, DirectionMetadata>,
+}
+
 struct DirectionMetadata {
     authored: LayoutDirection,
     unicode_bidi: UnicodeBidi,
@@ -79,6 +88,18 @@ pub struct TaffyLayoutEngine {
     /// Last frame's nodes, by the key their element asked for layout under.
     by_key: FxHashMap<u64, NodeId>,
     next_by_key: FxHashMap<u64, NodeId>,
+    /// The key each node was asked for under.
+    key_of: FxHashMap<NodeId, u64>,
+    /// What last frame recorded for each node as it was asked for, for subtrees kept whole.
+    last_frame: NodeRecords,
+    /// Nodes kept whole with their subtree this frame that no element asked for yet. See
+    /// [`Self::keep_subtree`].
+    kept: FxHashSet<NodeId>,
+    /// Kept measured nodes asked for again, whose new elements haven't measured anything yet.
+    adopted_measured: Vec<NodeId>,
+    /// Counts nodes made, restyled or given new children. Asking for kept nodes again as they
+    /// were leaves it as it was.
+    pub(crate) changes: usize,
     /// Nodes requested this frame. Other nodes in `alive` are removed when it ends.
     used: FxHashSet<NodeId>,
     alive: Vec<NodeId>,
@@ -125,6 +146,11 @@ impl TaffyLayoutEngine {
             layout_bounds_scratch_space: Vec::new(),
             by_key: FxHashMap::default(),
             next_by_key: FxHashMap::default(),
+            key_of: FxHashMap::default(),
+            last_frame: NodeRecords::default(),
+            kept: FxHashSet::default(),
+            adopted_measured: Vec::new(),
+            changes: 0,
             used: FxHashSet::default(),
             alive: Vec::new(),
             last_asked: FxHashMap::default(),
@@ -155,6 +181,7 @@ impl TaffyLayoutEngine {
                 }
             }
             self.taffy.remove(node).expect(EXPECT_MESSAGE);
+            self.key_of.remove(&node);
             self.last_asked.remove(&node);
             self.root_spaces.remove(&node);
             self.stretched.remove(&node);
@@ -163,14 +190,86 @@ impl TaffyLayoutEngine {
         self.by_key = std::mem::take(&mut self.next_by_key);
         self.checked.clear();
         self.restyled.clear();
+        self.kept.clear();
         self.absolute_layout_bounds.clear();
         self.absolute_outer_origins.clear();
         self.computed_available_spaces.clear();
-        self.vertical_alignments.clear();
-        self.inline_content.clear();
         self.inline_fragments.clear();
-        self.display_and_position.clear();
-        self.directions.clear();
+        // Kept for subtrees kept whole next frame.
+        self.last_frame.vertical_alignments = std::mem::take(&mut self.vertical_alignments);
+        self.last_frame.inline_content = std::mem::take(&mut self.inline_content);
+        self.last_frame.display_and_position = std::mem::take(&mut self.display_and_position);
+        self.last_frame.directions = std::mem::take(&mut self.directions);
+    }
+
+    /// Keeps last frame's node `root` for this frame with everything under it, as it was, without
+    /// any element asking for them. Returns whether it could: `root` must have been asked for
+    /// last frame, and nothing under it asked for yet this frame.
+    ///
+    /// An element asking for a kept node later this frame, under the same key, gets it as it is.
+    pub(crate) fn keep_subtree(&mut self, root: LayoutId) -> bool {
+        if self.fresh {
+            return false;
+        }
+        let root = root.0;
+        let Some(&key) = self.key_of.get(&root) else {
+            return false;
+        };
+        if self.by_key.get(&key) != Some(&root) {
+            return false;
+        }
+        let mut nodes = vec![root];
+        let mut ix = 0;
+        while ix < nodes.len() {
+            let node = nodes[ix];
+            if self.used.contains(&node)
+                || self
+                    .key_of
+                    .get(&node)
+                    .is_some_and(|key| self.next_by_key.contains_key(key))
+            {
+                return false;
+            }
+            let Ok(children) = self.taffy.children(node) else {
+                return false;
+            };
+            nodes.extend(children);
+            if let Some(logical) = self
+                .last_frame
+                .directions
+                .get(&LayoutId(node))
+                .and_then(|metadata| metadata.logical_children.as_ref())
+            {
+                nodes.extend(logical.iter().map(|child| child.0));
+            }
+            ix += 1;
+        }
+        for node in nodes {
+            self.used.insert(node);
+            if let Some(&key) = self.key_of.get(&node) {
+                self.next_by_key.insert(key, node);
+            }
+            let id = LayoutId(node);
+            let last = &mut self.last_frame;
+            if let Some(align) = last.vertical_alignments.remove(&id) {
+                self.vertical_alignments.insert(id, align);
+            }
+            if let Some(content) = last.inline_content.remove(&id) {
+                self.inline_content.insert(id, content);
+            }
+            if let Some(display) = last.display_and_position.remove(&id) {
+                self.display_and_position.insert(id, display);
+            }
+            if let Some(direction) = last.directions.remove(&id) {
+                self.directions.insert(id, direction);
+            }
+            if self.taffy.get_node_context(node).is_some() {
+                // Measures what it measured last frame: no need to ask it again.
+                self.checked.insert(node);
+            }
+            self.kept.insert(node);
+        }
+        true
     }
 
     #[cfg(test)]
@@ -185,6 +284,16 @@ impl TaffyLayoutEngine {
         }
         let key = key?;
         let node = *self.by_key.get(&key)?;
+        if self.kept.contains(&node) {
+            if self.taffy.get_node_context(node).is_some() != measured {
+                return None;
+            }
+            self.kept.remove(&node);
+            if measured {
+                self.adopted_measured.push(node);
+            }
+            return Some(node);
+        }
         if self.used.contains(&node)
             || self.next_by_key.contains_key(&key)
             || self.taffy.get_node_context(node).is_some() != measured
@@ -201,9 +310,13 @@ impl TaffyLayoutEngine {
     }
 
     fn adopt(&mut self, key: Option<u64>, node: NodeId) {
+        self.changes += 1;
         self.used.insert(node);
-        if let Some(key) = key {
-            self.next_by_key.entry(key).or_insert(node);
+        if let Some(key) = key
+            && let std::collections::hash_map::Entry::Vacant(entry) = self.next_by_key.entry(key)
+        {
+            entry.insert(node);
+            self.key_of.insert(node, key);
         }
     }
 
@@ -212,6 +325,7 @@ impl TaffyLayoutEngine {
         // `resolve_directions` owns this field, and sets it before every layout.
         style.direction = current.direction;
         if *current != style {
+            self.changes += 1;
             self.restyled.insert(node);
             self.taffy.set_style(node, style).expect(EXPECT_MESSAGE);
         }
@@ -243,6 +357,7 @@ impl TaffyLayoutEngine {
         // `set_children` rather than `new_with_children`, which would leave a kept child listed
         // under its old parent too.
         if self.taffy.children(node).expect(EXPECT_MESSAGE) != children {
+            self.changes += 1;
             self.taffy
                 .set_children(node, children)
                 .expect(EXPECT_MESSAGE);
@@ -291,6 +406,7 @@ impl TaffyLayoutEngine {
             let bidi_changed = context.unicode_bidi != unicode_bidi;
             context.unicode_bidi = unicode_bidi;
             if bidi_changed {
+                self.changes += 1;
                 self.taffy.mark_dirty(node).expect(EXPECT_MESSAGE);
             }
             node
@@ -322,6 +438,12 @@ impl TaffyLayoutEngine {
 
         self.display_and_position
             .insert(node_id, (style.display, style.position));
+        // A node kept whole was laid out already, and keeps the direction it resolved to.
+        let resolved = self
+            .directions
+            .get(&node_id)
+            .map(|metadata| metadata.resolved.clone())
+            .unwrap_or_else(LayoutDirectionHandle::new);
         self.directions.insert(
             node_id,
             DirectionMetadata {
@@ -330,7 +452,7 @@ impl TaffyLayoutEngine {
                 source_direction: None,
                 auto_direction_hint: None,
                 logical_children: None,
-                resolved: LayoutDirectionHandle::new(),
+                resolved,
             },
         );
     }
@@ -740,6 +862,17 @@ impl TaffyLayoutEngine {
             ix += 1;
         }
         nodes
+    }
+
+    /// Asks the kept measured nodes asked for again everything they were asked when they were
+    /// laid out, so their new elements measure what the old ones did. A node that answers
+    /// otherwise counts as a change.
+    pub(crate) fn settle_adopted(&mut self, window: &mut Window, cx: &mut App) {
+        for node in std::mem::take(&mut self.adopted_measured) {
+            if !self.answers_match(node, window, cx) {
+                self.changes += 1;
+            }
+        }
     }
 
     /// Asks a kept node everything it was asked before, and whether it answers the same.

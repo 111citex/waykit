@@ -203,7 +203,30 @@ pub struct ItemSize {
     pub contents: Size<Pixels>,
 }
 
+impl crate::app::Fingerprint for RefCell<UniformListScrollState> {
+    fn fingerprint(&self) -> Option<u64> {
+        let state = self.try_borrow().ok()?;
+        Some(crate::app::fingerprint_of((
+            state.deferred_scroll_to_item.as_ref().map(|item| {
+                (
+                    item.item_index,
+                    item.offset,
+                    item.scroll_strict,
+                    std::mem::discriminant(&item.strategy),
+                )
+            }),
+            state.y_flipped,
+        )))
+    }
+}
+
 impl UniformListScrollHandle {
+    /// What a view drawn from last frame checks to see whether this handle changed since, as
+    /// when it's asked to scroll to a row.
+    pub(crate) fn tracked_state(&self) -> crate::app::TrackedState {
+        crate::app::TrackedState::new(&self.0)
+    }
+
     /// Creates a handle that isn't attached to a list yet.
     ///
     /// Pass it to [`UniformList::track_scroll`] when you build the list.
@@ -727,6 +750,9 @@ impl Element for UniformList {
         window: &mut Window,
         cx: &mut App,
     ) {
+        if let Some(handle) = &self.scroll_handle {
+            cx.entities.reads.state_read(handle.tracked_state());
+        }
         self.interactivity.paint(
             global_id,
             inspector_id,

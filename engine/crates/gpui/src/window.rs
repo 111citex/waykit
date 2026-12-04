@@ -151,6 +151,17 @@ impl DispatchPhase {
     }
 }
 
+/// What every view may read of the window. See [`Window::view_retention`].
+#[derive(Clone, Copy, PartialEq)]
+struct DrawnWith {
+    viewport_size: Size<Pixels>,
+    scale_factor: f32,
+    rem_size: Pixels,
+    appearance: WindowAppearance,
+    active: bool,
+    focus: Option<FocusId>,
+}
+
 struct WindowInvalidatorInner {
     #[cfg(feature = "profiler")]
     pub window_id: WindowId,
@@ -1182,7 +1193,7 @@ pub(crate) struct Frame {
     pub(crate) tooltip_requests: Vec<Option<TooltipRequest>>,
     cursor_styles: Vec<CursorStyleRequest>,
     #[cfg(any(test, feature = "test-support"))]
-    pub(crate) debug_bounds: FxHashMap<String, Bounds<Pixels>>,
+    pub(crate) debug_bounds: DebugBounds,
     #[cfg(any(feature = "inspector", debug_assertions))]
     pub(crate) next_inspector_instance_ids: FxHashMap<Rc<crate::InspectorElementPath>, usize>,
     #[cfg(any(feature = "inspector", debug_assertions))]
@@ -1213,9 +1224,72 @@ pub(crate) struct PaintIndex {
     tab_handle_index: usize,
     selectable_texts_index: usize,
     line_layout_index: LineLayoutIndex,
+    #[cfg(any(test, feature = "test-support"))]
+    debug_bounds_index: usize,
+}
+
+/// Where elements with a debug selector were painted, in the order they were. A selector
+/// painted twice is where it was painted last.
+#[cfg(any(test, feature = "test-support"))]
+#[derive(Default)]
+pub(crate) struct DebugBounds(Vec<(String, Bounds<Pixels>)>);
+
+#[cfg(any(test, feature = "test-support"))]
+impl DebugBounds {
+    pub(crate) fn get(&self, selector: &str) -> Option<&Bounds<Pixels>> {
+        self.0
+            .iter()
+            .rev()
+            .find(|(name, _)| name == selector)
+            .map(|(_, bounds)| bounds)
+    }
+
+    pub(crate) fn contains_key(&self, selector: &str) -> bool {
+        self.get(selector).is_some()
+    }
+
+    pub(crate) fn insert(&mut self, selector: String, bounds: Bounds<Pixels>) {
+        self.0.push((selector, bounds));
+    }
+
+    pub(crate) fn len(&self) -> usize {
+        self.0.len()
+    }
+
+    fn clear(&mut self) {
+        self.0.clear();
+    }
 }
 
 impl PrepaintStateIndex {
+    /// Where this index, within a stretch of last frame that began at `from`, is in the copy
+    /// of that stretch that begins at `to`.
+    pub(crate) fn moved(&self, from: &Self, to: &Self) -> Self {
+        let moved = |index: usize, from: usize, to: usize| index - from + to;
+        Self {
+            hitboxes_index: moved(self.hitboxes_index, from.hitboxes_index, to.hitboxes_index),
+            tooltips_index: moved(self.tooltips_index, from.tooltips_index, to.tooltips_index),
+            deferred_draws_index: moved(
+                self.deferred_draws_index,
+                from.deferred_draws_index,
+                to.deferred_draws_index,
+            ),
+            dispatch_tree_index: moved(
+                self.dispatch_tree_index,
+                from.dispatch_tree_index,
+                to.dispatch_tree_index,
+            ),
+            accessed_element_states_index: moved(
+                self.accessed_element_states_index,
+                from.accessed_element_states_index,
+                to.accessed_element_states_index,
+            ),
+            line_layout_index: self
+                .line_layout_index
+                .moved(&from.line_layout_index, &to.line_layout_index),
+        }
+    }
+
     /// Whether no tooltips or deferred draws came in between.
     pub(crate) fn same_windows(&self, other: &Self) -> bool {
         self.tooltips_index == other.tooltips_index
@@ -1224,6 +1298,59 @@ impl PrepaintStateIndex {
 }
 
 impl PaintIndex {
+    /// Where this index, within a stretch of last frame that began at `from`, is in the copy
+    /// of that stretch that begins at `to`.
+    pub(crate) fn moved(&self, from: &Self, to: &Self) -> Self {
+        let moved = |index: usize, from: usize, to: usize| index - from + to;
+        Self {
+            scene_index: moved(self.scene_index, from.scene_index, to.scene_index),
+            mouse_listeners_index: moved(
+                self.mouse_listeners_index,
+                from.mouse_listeners_index,
+                to.mouse_listeners_index,
+            ),
+            pointer_observers_index: moved(
+                self.pointer_observers_index,
+                from.pointer_observers_index,
+                to.pointer_observers_index,
+            ),
+            input_handlers_index: moved(
+                self.input_handlers_index,
+                from.input_handlers_index,
+                to.input_handlers_index,
+            ),
+            cursor_styles_index: moved(
+                self.cursor_styles_index,
+                from.cursor_styles_index,
+                to.cursor_styles_index,
+            ),
+            accessed_element_states_index: moved(
+                self.accessed_element_states_index,
+                from.accessed_element_states_index,
+                to.accessed_element_states_index,
+            ),
+            tab_handle_index: moved(
+                self.tab_handle_index,
+                from.tab_handle_index,
+                to.tab_handle_index,
+            ),
+            selectable_texts_index: moved(
+                self.selectable_texts_index,
+                from.selectable_texts_index,
+                to.selectable_texts_index,
+            ),
+            line_layout_index: self
+                .line_layout_index
+                .moved(&from.line_layout_index, &to.line_layout_index),
+            #[cfg(any(test, feature = "test-support"))]
+            debug_bounds_index: moved(
+                self.debug_bounds_index,
+                from.debug_bounds_index,
+                to.debug_bounds_index,
+            ),
+        }
+    }
+
     /// Whether no input handlers or pointer observers came in between.
     pub(crate) fn same_handlers(&self, other: &Self) -> bool {
         self.input_handlers_index == other.input_handlers_index
@@ -1260,7 +1387,7 @@ impl Frame {
             cursor_styles: Vec::new(),
 
             #[cfg(any(test, feature = "test-support"))]
-            debug_bounds: FxHashMap::default(),
+            debug_bounds: DebugBounds::default(),
 
             #[cfg(any(feature = "inspector", debug_assertions))]
             next_inspector_instance_ids: FxHashMap::default(),
@@ -1458,6 +1585,16 @@ pub struct Window {
     /// Nothing but scrolling called for the frame being drawn.
     pub(crate) only_scrolled: bool,
     pub(crate) frames_drawn: u64,
+    /// Views that didn't change are drawn from what they drew last frame. `WAYKIT_VIEW_RETENTION=0`
+    /// turns it off, and every view not cached is then built every frame.
+    pub(crate) view_retention: bool,
+    /// Something drawn this frame may be wrong: everything is built again next frame.
+    pub(crate) refresh_after_frame: bool,
+    /// Views that asked for an animation frame while they were drawn.
+    animating: RefCell<FxHashSet<EntityId>>,
+    /// What every view may read of the window, as it was last frame. When it differs, everything is
+    /// built again.
+    drawn_with: Option<DrawnWith>,
     transactions: usize,
     /// Something in the row being prepainted can't be moved as it is.
     pub(crate) row_is_pinned: bool,
@@ -2261,6 +2398,10 @@ impl Window {
             refreshing: false,
             only_scrolled: false,
             frames_drawn: 0,
+            view_retention: !std::env::var("WAYKIT_VIEW_RETENTION").is_ok_and(|value| value == "0"),
+            drawn_with: None,
+            refresh_after_frame: false,
+            animating: RefCell::default(),
             transactions: 0,
             row_is_pinned: false,
             keep_rows: !std::env::var("GPUI_KEEP_ROWS").is_ok_and(|value| value == "0"),
@@ -3024,6 +3165,8 @@ impl Window {
     /// and skip the frame request when it is set.
     pub fn request_animation_frame(&self) {
         let entity = self.current_view();
+        // What it draws depends on the time: it's built again next frame, however that comes.
+        self.animating.borrow_mut().insert(entity);
         self.on_next_frame(move |_, cx| cx.notify(entity));
     }
 
@@ -3599,7 +3742,21 @@ impl Window {
         let draw_started = cx.recording_stats.then(std::time::Instant::now);
 
         self.invalidate_entities();
+        for view in self.animating.take() {
+            self.mark_view_dirty(view);
+        }
         self.frames_drawn += 1;
+        let drawn_with = DrawnWith {
+            viewport_size: self.viewport_size,
+            scale_factor: self.scale_factor(),
+            rem_size: self.rem_size,
+            appearance: self.appearance,
+            active: self.active.get(),
+            focus: self.focus,
+        };
+        if self.drawn_with.replace(drawn_with) != Some(drawn_with) {
+            self.refreshing = true;
+        }
         self.only_scrolled = !self.invalidator.set_changed(false) && !self.refreshing;
         // Lists catch up with the render thread first, so this frame sees them where they are.
         let scale_factor = self.scale_factor();
@@ -3618,6 +3775,7 @@ impl Window {
             self.mark_view_dirty(view);
         }
         cx.entities.clear_accessed();
+        cx.entities.reads.begin_frame();
         debug_assert!(self.rendered_entity_stack.is_empty());
         self.invalidator.set_dirty(false);
         self.requested_autoscroll = None;
@@ -3653,6 +3811,7 @@ impl Window {
             }
         }
         self.dirty_views.clear();
+        cx.entities.reads.end_frame();
         self.next_frame.window_active = self.active.get();
 
         // Register requested input handler with the platform window.
@@ -3745,7 +3904,7 @@ impl Window {
         // panel). `Window::focus` suppresses `refresh` while a draw is in progress, so
         // schedule another frame here to render the new focus state and dispatch the
         // resulting focus events.
-        if self.focus != focus_before_listeners {
+        if self.focus != focus_before_listeners || mem::take(&mut self.refresh_after_frame) {
             self.refresh();
         }
         self.needs_present.set(true);
@@ -4198,6 +4357,35 @@ impl Window {
         sorted_indices
     }
 
+    /// The element states of type `S` drawn last frame within `range` of this frame's accessed
+    /// states, which a stretch of last frame copied into this one, to be moved along with it.
+    pub(crate) fn copied_element_states<S: 'static>(
+        &mut self,
+        range: Range<usize>,
+        mut f: impl FnMut(&mut S),
+    ) {
+        let type_id = TypeId::of::<S>();
+        for key in &self.next_frame.accessed_element_states[range] {
+            if key.1 != type_id {
+                continue;
+            }
+            // Not visited this frame, so still with last frame's states.
+            if let Some(state) = self
+                .rendered_frame
+                .element_states
+                .get_mut(key)
+                .and_then(|state| state.inner.downcast_mut::<Option<S>>())
+                .and_then(Option::as_mut)
+            {
+                f(state);
+            }
+        }
+    }
+
+    pub(crate) fn accessed_element_states_len(&self) -> usize {
+        self.next_frame.accessed_element_states.len()
+    }
+
     pub(crate) fn prepaint_index(&self) -> PrepaintStateIndex {
         PrepaintStateIndex {
             hitboxes_index: self.next_frame.hitboxes.len(),
@@ -4272,10 +4460,17 @@ impl Window {
             tab_handle_index: self.next_frame.tab_stops.paint_index(),
             selectable_texts_index: self.next_frame.selectable_texts.len(),
             line_layout_index: self.text_system.layout_index(),
+            #[cfg(any(test, feature = "test-support"))]
+            debug_bounds_index: self.next_frame.debug_bounds.len(),
         }
     }
 
     pub(crate) fn reuse_paint(&mut self, range: Range<PaintIndex>) {
+        #[cfg(any(test, feature = "test-support"))]
+        self.next_frame.debug_bounds.0.extend_from_slice(
+            &self.rendered_frame.debug_bounds.0
+                [range.start.debug_bounds_index..range.end.debug_bounds_index],
+        );
         Rc::make_mut(&mut self.next_frame.pointer_observers).extend(
             self.rendered_frame.pointer_observers
                 [range.start.pointer_observers_index..range.end.pointer_observers_index]
@@ -6238,6 +6433,44 @@ impl Window {
             .as_mut()
             .unwrap()
             .set_logical_children(node_id, children);
+    }
+
+    /// Where the element asking for layout stands in the element tree, to ask for the same nodes
+    /// again later in the frame with [`Self::with_layout_path_entry`].
+    pub(crate) fn layout_path_entry(&self) -> Option<LayoutPathEntry> {
+        self.layout_path.last().cloned()
+    }
+
+    /// Asks for layout in `f` as an element standing at `entry` would.
+    pub(crate) fn with_layout_path_entry<R>(
+        &mut self,
+        entry: LayoutPathEntry,
+        f: impl FnOnce(&mut Self) -> R,
+    ) -> R {
+        let depth = self.layout_path.len();
+        self.layout_path.push(entry);
+        let result = f(self);
+        self.layout_path.truncate(depth);
+        result
+    }
+
+    /// Keeps last frame's layout node `root` with everything under it. See
+    /// [`TaffyLayoutEngine::keep_subtree`].
+    pub(crate) fn keep_layout_subtree(&mut self, root: LayoutId) -> bool {
+        self.layout_engine.as_mut().unwrap().keep_subtree(root)
+    }
+
+    /// Measures again what kept measured nodes asked for again measured. See
+    /// [`TaffyLayoutEngine::settle_adopted`].
+    pub(crate) fn settle_adopted_layout(&mut self, cx: &mut App) {
+        let mut layout_engine = self.layout_engine.take().unwrap();
+        layout_engine.settle_adopted(self, cx);
+        self.layout_engine = Some(layout_engine);
+    }
+
+    /// Counts layout nodes made, restyled or given new children so far.
+    pub(crate) fn layout_changes(&self) -> usize {
+        self.layout_engine.as_ref().unwrap().changes
     }
 
     pub(crate) fn set_layout_auto_direction_hint(
@@ -10649,7 +10882,8 @@ mod tests {
 }
 
 /// One level of the element tree while layout is being requested.
-struct LayoutPathEntry {
+#[derive(Clone)]
+pub(crate) struct LayoutPathEntry {
     /// Made from its parent's key and its id, or its place among its siblings.
     key: u64,
     children: u32,

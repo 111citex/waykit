@@ -17,15 +17,20 @@ static ALLOCATOR: waykit::inspector::CountingAllocator = waykit::inspector::Coun
 
 struct Page {
     controls: Entity<VideoControls>,
+    /// The look picked here. Kept rather than read from the controls, which change every frame
+    /// while the video plays: the page reading them would be built again with them.
+    look: ControlsLook,
 }
 
 impl Render for Page {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         theme_window(window, cx);
         let theme = cx.theme();
-        let look = self.controls.read(cx).look();
+        let look = self.look;
+        let page = cx.entity().downgrade();
         let look_button = |id: &'static str, label: &'static str, this_look: ControlsLook| {
             let controls = self.controls.clone();
+            let page = page.clone();
             Button::new(id, label)
                 .style(if look == this_look {
                     ButtonStyle::Prominent
@@ -34,7 +39,12 @@ impl Render for Page {
                 })
                 .surface(Surface::Glass)
                 .on_click(move |_, _, cx| {
-                    controls.update(cx, |controls, cx| controls.set_look(this_look, cx))
+                    controls.update(cx, |controls, cx| controls.set_look(this_look, cx));
+                    page.update(cx, |page, cx| {
+                        page.look = this_look;
+                        cx.notify();
+                    })
+                    .ok();
                 })
         };
         div()
@@ -156,7 +166,8 @@ fn main() {
                             println!("Quality picked: {:?}", chosen.0);
                         })
                         .detach();
-                        Page { controls }
+                        let look = controls.read(cx).look();
+                        Page { controls, look }
                     })
                 },
             )

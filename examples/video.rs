@@ -53,7 +53,13 @@ impl Render for Page {
                     .rounded(px(20.))
                     .rounded_smoothing(1.)
                     .overflow_hidden()
-                    .child(self.controls.clone()),
+                    // Reused as it was when only the controls change, such as the playback bar
+                    // moving, so the rest of the page isn't rebuilt with them.
+                    .child(
+                        self.controls
+                            .clone()
+                            .cached(waykit::StyleRefinement::default().size_full()),
+                    ),
             )
             .child(
                 div()

@@ -342,9 +342,11 @@ async fn register(app_id: &str) -> Result<ashpd::zbus::Connection, ashpd::Error>
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(feature = "test-support")]
     use gpui::{IntoElement, Render, TestAppContext, div, prelude::*};
 
     /// Counts which of its shortcuts ran.
+    #[cfg(feature = "test-support")]
     struct Page {
         focus: FocusHandle,
         local: usize,
@@ -352,6 +354,7 @@ mod tests {
         shortcuts: Vec<Subscription>,
     }
 
+    #[cfg(feature = "test-support")]
     impl Render for Page {
         fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
             div()
@@ -360,6 +363,7 @@ mod tests {
         }
     }
 
+    #[cfg(feature = "test-support")]
     #[gpui::test]
     fn focused_shortcuts_win_over_local_ones_and_stop_when_dropped(cx: &mut TestAppContext) {
         let (page, cx) = cx.add_window_view(|_, cx| {
@@ -410,6 +414,7 @@ mod tests {
         assert_eq!(counts(cx), (2, 2));
     }
 
+    #[cfg(feature = "test-support")]
     #[gpui::test]
     fn global_shortcuts_work_inside_the_app_before_the_desktop_has_them(cx: &mut TestAppContext) {
         let (page, cx) = cx.add_window_view(|_, cx| {

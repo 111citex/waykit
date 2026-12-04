@@ -18,6 +18,9 @@ onest-font = []
 video = ["dep:alhazen-core"]
 # Shortcuts that work while another app is in front, through the desktop.
 global-shortcuts = ["dep:ashpd", "dep:futures"]
+# For waykit's own tests only. It makes windows redraw right after every event, so never build
+# apps or examples with it: `cargo test --features test-support`.
+test-support = ["gpui/test-support"]
 
 [dependencies]
 gpui = { path = "engine/crates/gpui", package = "gpui-ce" }
@@ -29,7 +32,6 @@ futures = { version = "0.3", optional = true }
 
 [dev-dependencies]
 tempfile = "3"
-gpui = { path = "engine/crates/gpui", package = "gpui-ce", features = ["test-support"] }
 
 # Decoding unoptimized is many times slower than real time.
 [profile.dev.package.rav1d]

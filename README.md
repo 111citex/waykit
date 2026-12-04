@@ -55,7 +55,7 @@ default, and fit in with the rest of the desktop. It is built on
 | | Drag label | Working |
 | | Menus, tables, date pickers | Planned |
 | Theming | Meteorite Gray, Black, and White, switchable while running | Working |
-| | Following GTK and Qt colors | Planned |
+| | Following GTK and Qt colors, including when they change | Working |
 | Media | Video playback | Planned |
 
 ## Example
@@ -89,10 +89,9 @@ long as they do in gpui-ce.
 
 ## Roadmap
 
-1. GTK/Qt color scheme integration
-2. Video playback, using [alhazen](https://github.com/alhazen-rs/alhazen-core)
-3. Component library
-4. A single example application demonstrating every feature
+1. Video playback, using [alhazen](https://github.com/alhazen-rs/alhazen-core)
+2. Component library
+3. A single example application demonstrating every feature
 
 Two applications are planned on top of waykit: **Wayplorer**, a file explorer and file picker,
 and **Wayemail**, a Gmail client.

@@ -165,7 +165,10 @@ impl crate::app::Fingerprint for RefCell<StateInner> {
                 FollowState::Tail { is_following } => 1 + is_following as u8,
             },
             std::mem::discriminant(&state.measuring_behavior),
-            matches!(state.measuring_behavior, ListMeasuringBehavior::Measure(true)),
+            matches!(
+                state.measuring_behavior,
+                ListMeasuringBehavior::Measure(true)
+            ),
         )))
     }
 }

@@ -47,7 +47,9 @@ fn a_zoomed_window_is_bigger_and_takes_presses_where_things_are_shown(cx: &mut T
         move |_, _| Target { presses }
     });
     let (system_scale, viewport) = window
-        .update(cx, |_, window, _| (window.scale_factor(), window.viewport_size()))
+        .update(cx, |_, window, _| {
+            (window.scale_factor(), window.viewport_size())
+        })
         .unwrap();
 
     let any = window.into();
@@ -60,11 +62,19 @@ fn a_zoomed_window_is_bigger_and_takes_presses_where_things_are_shown(cx: &mut T
     .unwrap();
     cx.run_until_parked();
     // The box at 40 to 60 is shown at 80 to 120 of the desktop's pixels.
-    cx.update_window(any, |_, window, cx| press(window, point(px(50.), px(50.)), cx))
-        .unwrap();
-    assert_eq!(presses.get(), 0, "a press where the box was before zooming missed it");
-    cx.update_window(any, |_, window, cx| press(window, point(px(100.), px(100.)), cx))
-        .unwrap();
+    cx.update_window(any, |_, window, cx| {
+        press(window, point(px(50.), px(50.)), cx)
+    })
+    .unwrap();
+    assert_eq!(
+        presses.get(),
+        0,
+        "a press where the box was before zooming missed it"
+    );
+    cx.update_window(any, |_, window, cx| {
+        press(window, point(px(100.), px(100.)), cx)
+    })
+    .unwrap();
     assert_eq!(presses.get(), 1);
 
     cx.update_window(any, |_, window, cx| {
@@ -73,8 +83,10 @@ fn a_zoomed_window_is_bigger_and_takes_presses_where_things_are_shown(cx: &mut T
     })
     .unwrap();
     cx.run_until_parked();
-    cx.update_window(any, |_, window, cx| press(window, point(px(50.), px(50.)), cx))
-        .unwrap();
+    cx.update_window(any, |_, window, cx| {
+        press(window, point(px(50.), px(50.)), cx)
+    })
+    .unwrap();
     assert_eq!(presses.get(), 2);
 }
 

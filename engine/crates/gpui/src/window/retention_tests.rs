@@ -85,10 +85,12 @@ impl Render for Panel {
 struct Page {
     panels: Vec<Entity<Panel>>,
     rows: Vec<String>,
+    renders: Rc<Cell<usize>>,
 }
 
 impl Render for Page {
     fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        self.renders.set(self.renders.get() + 1);
         div()
             .size_full()
             .flex()
@@ -122,7 +124,9 @@ fn open(cx: &mut TestAppContext) -> WindowHandle<Page> {
                 cx.new(|_| Panel {
                     shared: shared.clone(),
                     badge,
-                    words: (0..3).map(|word| format!("panel {panel} word {word}")).collect(),
+                    words: (0..3)
+                        .map(|word| format!("panel {panel} word {word}"))
+                        .collect(),
                     color: panel % COLORS.len(),
                     wide: panel % 2 == 0,
                     renders: Rc::default(),
@@ -132,6 +136,7 @@ fn open(cx: &mut TestAppContext) -> WindowHandle<Page> {
         Page {
             panels,
             rows: (0..4).map(|row| format!("row {row}")).collect(),
+            renders: Rc::default(),
         }
     });
     cx.run_until_parked();
@@ -146,6 +151,10 @@ struct Painted {
     text: Vec<(Bounds<ScaledPixels>, ContentMask<ScaledPixels>, AtlasTile)>,
 
     hitboxes: Vec<Bounds<Pixels>>,
+    /// Each dispatch node's parent, view, focus and listener count. Views and focus are told
+    /// apart by the order they first appear in, since the windows have entities of their own.
+    dispatch: Vec<(Option<usize>, Option<usize>, Option<usize>, usize)>,
+    mouse_listeners: usize,
 }
 
 fn painted(window: &Window) -> Painted {
@@ -155,9 +164,21 @@ fn painted(window: &Window) -> Painted {
     let mut text: Vec<_> = scene
         .monochrome_sprites
         .iter()
-        .map(|sprite| (sprite.order, sprite.bounds, sprite.content_mask, sprite.tile.clone()))
+        .map(|sprite| {
+            (
+                sprite.order,
+                sprite.bounds,
+                sprite.content_mask,
+                sprite.tile.clone(),
+            )
+        })
         .chain(scene.subpixel_sprites.iter().map(|sprite| {
-            (sprite.order, sprite.bounds, sprite.content_mask, sprite.tile.clone())
+            (
+                sprite.order,
+                sprite.bounds,
+                sprite.content_mask,
+                sprite.tile.clone(),
+            )
         }))
         .collect();
     text.sort_by_key(|(order, ..)| *order);
@@ -176,6 +197,38 @@ fn painted(window: &Window) -> Painted {
             .iter()
             .map(|hitbox| hitbox.bounds)
             .collect(),
+        dispatch: {
+            let mut views = Vec::new();
+            let mut focus = Vec::new();
+            fn order<T: PartialEq>(seen: &mut Vec<T>, item: T) -> usize {
+                seen.iter()
+                    .position(|known| *known == item)
+                    .unwrap_or_else(|| {
+                        seen.push(item);
+                        seen.len() - 1
+                    })
+            }
+            window
+                .rendered_frame
+                .dispatch_tree
+                .shape()
+                .into_iter()
+                .map(|(parent, view, focus_id, listeners)| {
+                    (
+                        parent,
+                        view.map(|view| order(&mut views, view)),
+                        focus_id.map(|id| order(&mut focus, id)),
+                        listeners,
+                    )
+                })
+                .collect()
+        },
+        mouse_listeners: window
+            .rendered_frame
+            .mouse_listeners
+            .iter()
+            .filter(|listener| listener.is_some())
+            .count(),
     }
 }
 
@@ -183,7 +236,11 @@ fn painted(window: &Window) -> Painted {
 #[derive(Clone, Debug)]
 enum Change {
     /// A panel's word, changed and the panel notified.
-    Word { panel: usize, word: usize, text: String },
+    Word {
+        panel: usize,
+        word: usize,
+        text: String,
+    },
     /// A panel's color, changed and the panel notified.
     Color { panel: usize, color: usize },
     /// A panel's width, changed and the panel notified.
@@ -230,18 +287,21 @@ impl Change {
             .update(cx, |page, _, cx| {
                 let panel = |index: usize| page.panels[index].clone();
                 match self.clone() {
-                    Change::Word { panel: index, word, text } => {
-                        panel(index).update(cx, |panel, cx| {
-                            panel.words[word] = text;
-                            cx.notify();
-                        })
-                    }
-                    Change::Color { panel: index, color } => {
-                        panel(index).update(cx, |panel, cx| {
-                            panel.color = color;
-                            cx.notify();
-                        })
-                    }
+                    Change::Word {
+                        panel: index,
+                        word,
+                        text,
+                    } => panel(index).update(cx, |panel, cx| {
+                        panel.words[word] = text;
+                        cx.notify();
+                    }),
+                    Change::Color {
+                        panel: index,
+                        color,
+                    } => panel(index).update(cx, |panel, cx| {
+                        panel.color = color;
+                        cx.notify();
+                    }),
                     Change::Width { panel: index } => panel(index).update(cx, |panel, cx| {
                         panel.wide = !panel.wide;
                         cx.notify();
@@ -282,14 +342,35 @@ fn draw_both(
 ) {
     change.apply(reusing, cx);
     change.apply(fresh, cx);
-    fresh
-        .update(cx, |_, window, _| window.refresh())
-        .unwrap();
+    fresh.update(cx, |_, window, _| window.refresh()).unwrap();
     cx.run_until_parked();
-    let reused = reusing
-        .update(cx, |_, window, _| painted(window))
-        .unwrap();
+    let reused = reusing.update(cx, |_, window, _| painted(window)).unwrap();
     let from_scratch = fresh.update(cx, |_, window, _| painted(window)).unwrap();
+    assert_eq!(
+        reused.mouse_listeners, from_scratch.mouse_listeners,
+        "listeners after {change:?}"
+    );
+    if reused.dispatch != from_scratch.dispatch {
+        for (index, (a, b)) in reused
+            .dispatch
+            .iter()
+            .zip(&from_scratch.dispatch)
+            .enumerate()
+        {
+            if a != b {
+                panic!(
+                    "dispatch node {index} after {change:?}: {a:?} vs {b:?}; lengths {} {}",
+                    reused.dispatch.len(),
+                    from_scratch.dispatch.len()
+                );
+            }
+        }
+        panic!(
+            "dispatch lengths {} {}",
+            reused.dispatch.len(),
+            from_scratch.dispatch.len()
+        );
+    }
     assert_eq!(reused, from_scratch, "after {change:?}");
 }
 
@@ -336,18 +417,33 @@ fn views_that_did_not_change_are_not_built_again(cx: &mut TestAppContext) {
     assert_eq!(built(&panels, &before.0), [0, 0, 1, 0, 0, 0]);
     assert_eq!(built(&badges, &before.1), [0, 0, 0, 0, 0, 0]);
 
-    // Only badge 4 is, inside panel 4 drawn around it... once splicing lands. Until then,
-    // panel 4 is built again to reach it, and nothing else.
-    let before = renders(window, cx);
+    // Only badge 4 is: panel 4 and the page are drawn from last frame around it.
+    let page_renders =
+        |cx: &mut TestAppContext| window.update(cx, |page, _, _| page.renders.get()).unwrap();
+    let (before, page_before) = (renders(window, cx), page_renders(cx));
     Change::Badge {
         panel: 4,
-        text: "new".into(),
+        text: "badge 9".into(),
     }
     .apply(window, cx);
     cx.run_until_parked();
     let (panels, badges) = renders(window, cx);
-    assert_eq!(built(&panels, &before.0), [0, 0, 0, 0, 1, 0]);
+    assert_eq!(built(&panels, &before.0), [0; 6]);
     assert_eq!(built(&badges, &before.1), [0, 0, 0, 0, 1, 0]);
+    assert_eq!(page_renders(cx) - page_before, 0);
+
+    // A badge that needs more room has its panel built again, and the page, once each.
+    let (before, page_before) = (renders(window, cx), page_renders(cx));
+    Change::Badge {
+        panel: 3,
+        text: "a much longer badge".into(),
+    }
+    .apply(window, cx);
+    cx.run_until_parked();
+    let (panels, badges) = renders(window, cx);
+    assert_eq!(built(&panels, &before.0)[3], 1);
+    assert_eq!(built(&badges, &before.1), [0, 0, 0, 1, 0, 0]);
+    assert_eq!(page_renders(cx) - page_before, 1);
 
     // The data every panel shows changed: every panel is built again, their badges aren't.
     let before = renders(window, cx);

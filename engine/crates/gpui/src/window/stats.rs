@@ -98,7 +98,12 @@ mod tests {
     fn windows_record_only_once_asked(cx: &mut TestAppContext) {
         let (view, cx) = cx.add_window_view(|_, _| Counted);
         let drawn = |cx: &mut crate::VisualTestContext| {
-            cx.update(|window, _| (window.stats().frames_drawn(), window.stats().views().count()))
+            cx.update(|window, _| {
+                (
+                    window.stats().frames_drawn(),
+                    window.stats().views().count(),
+                )
+            })
         };
         assert_eq!(drawn(cx), (0, 0), "nothing is recorded unless asked");
 

@@ -68,6 +68,16 @@ use std::{
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
 pub(crate) struct DispatchNodeId(usize);
 
+impl DispatchNodeId {
+    pub(crate) fn new(index: usize) -> Self {
+        Self(index)
+    }
+
+    pub(crate) fn index(self) -> usize {
+        self.0
+    }
+}
+
 pub(crate) struct DispatchTree {
     node_stack: Vec<DispatchNodeId>,
     pub(crate) context_stack: Vec<KeyContext>,
@@ -241,6 +251,44 @@ impl DispatchTree {
             self.view_stack.pop();
         }
         self.node_stack.pop();
+    }
+
+    /// Each node's parent, view, focus and how many listeners it has, in order, for tests to
+    /// compare trees.
+    #[cfg(test)]
+    pub(crate) fn shape(&self) -> Vec<(Option<usize>, Option<EntityId>, Option<FocusId>, usize)> {
+        self.nodes
+            .iter()
+            .map(|node| {
+                (
+                    node.parent.map(|parent| parent.0),
+                    node.view_id,
+                    node.focus_id,
+                    node.key_listeners.len()
+                        + node.action_listeners.len()
+                        + node.modifiers_changed_listeners.len(),
+                )
+            })
+            .collect()
+    }
+
+    /// The parent of `node`.
+    pub(crate) fn node_parent(&self, node: DispatchNodeId) -> Option<DispatchNodeId> {
+        self.nodes[node.0].parent
+    }
+
+    /// Moves `source`'s node `node` here, under the node active, and leaves it active. Returns
+    /// whether it holds `focus`.
+    pub(crate) fn copy_node(
+        &mut self,
+        source: &mut Self,
+        node: DispatchNodeId,
+        focus: Option<FocusId>,
+    ) -> bool {
+        let source_node = &mut source.nodes[node.0];
+        let holds_focus = source_node.focus_id.is_some() && source_node.focus_id == focus;
+        self.move_node(source_node);
+        holds_focus
     }
 
     fn move_node(&mut self, source: &mut DispatchNode) {

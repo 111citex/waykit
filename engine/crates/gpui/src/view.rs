@@ -2,12 +2,17 @@ use crate::{
     AnyElement, AnyEntity, AnyWeakEntity, App, Bounds, ContentMask, Context, Element, ElementId,
     Entity, EntityId, GlobalElementId, InspectorElementId, IntoElement, LayoutId, PaintIndex,
     Pixels, PrepaintStateIndex, Render, RenderOnce, ResolvedDirection, Style, StyleRefinement,
-    TextStyle, UnicodeBidi, WeakEntity, app::Reads, window::LayoutPathEntry,
+    TextStyle, UnicodeBidi, WeakEntity,
+    app::{Reads, Recorded},
+    key_dispatch::DispatchNodeId,
+    window::{Inherited, LayoutPathEntry, OpenCopy},
 };
 use crate::{Empty, Window};
 use anyhow::Result;
+use collections::FxHashSet;
 use refineable::Refineable;
 use std::mem;
+use std::rc::Rc;
 use std::{any::TypeId, fmt, ops::Range};
 
 /// A type-erased handle to a view.
@@ -125,6 +130,10 @@ impl View for AnyView {
 
     fn depends_only_on_reads(&self) -> bool {
         true
+    }
+
+    fn any_view(&self) -> Option<AnyView> {
+        Some(self.clone())
     }
 
     fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
@@ -259,6 +268,12 @@ pub trait View: 'static + Sized {
         false
     }
 
+    /// The view as an [`AnyView`], for one that can be rendered on its own, without its parent.
+    #[doc(hidden)]
+    fn any_view(&self) -> Option<AnyView> {
+        None
+    }
+
     /// Renders this view into elements. Takes `self` by value, so the view is used up.
     fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement;
 }
@@ -311,6 +326,10 @@ impl<T: Render> View for Entity<T> {
 
     fn depends_only_on_reads(&self) -> bool {
         true
+    }
+
+    fn any_view(&self) -> Option<AnyView> {
+        Some(self.clone().into())
     }
 
     #[inline]
@@ -370,6 +389,8 @@ impl<T: Render> Entity<T> {
 pub struct ViewElement<V: View> {
     view: Option<V>,
     entity_id: Option<EntityId>,
+    /// The view, to build it again on its own later. See [`View::any_view`].
+    view_handle: Option<AnyView>,
     cached_style: Option<StyleRefinement>,
     #[cfg(debug_assertions)]
     source: &'static core::panic::Location<'static>,
@@ -382,6 +403,7 @@ impl<V: View> ViewElement<V> {
         let entity_id = view.entity_id();
         ViewElement {
             entity_id,
+            view_handle: view.any_view(),
             cached_style: None,
             view: Some(view),
             #[cfg(debug_assertions)]
@@ -413,16 +435,35 @@ impl<V: View> IntoElement for ViewElement<V> {
 }
 
 /// What a view drawn in one frame keeps for the next, to be drawn again from it.
-struct ViewElementState {
+pub(crate) struct ViewElementState {
     prepaint_range: Range<PrepaintStateIndex>,
     paint_range: Range<PaintIndex>,
     cache_key: ViewElementCacheKey,
     /// What it read while it was drawn, the views in it included.
     reads: Reads,
+    /// What it read itself, outside the views drawn in it that keep what they drew.
+    own_reads: Reads,
     /// The frame its ranges point into.
     drawn_in: u64,
     /// Its root's layout node, for a view laid out with the elements around it.
     layout_root: Option<LayoutId>,
+    /// The views drawn in it that keep what they drew, in the order they were drawn: each can
+    /// be built again on its own, in the view drawn from last frame around it.
+    nested: Rc<[GlobalElementId]>,
+    /// How to build it again on its own, where it was drawn. `None` when it can't be.
+    rebuild: Option<Rebuild>,
+}
+
+/// What it takes to build a view again on its own, where it was drawn last frame.
+#[derive(Clone)]
+struct Rebuild {
+    view: AnyView,
+    cached_style: Option<StyleRefinement>,
+    /// Where it stood among the elements asking for layout.
+    layout_entry: LayoutPathEntry,
+    prepaint: Inherited,
+    /// What it inherited where it was painted, once it was.
+    paint: Option<Inherited>,
 }
 
 impl ViewElementState {
@@ -431,7 +472,22 @@ impl ViewElementState {
         self.drawn_in + 1 == window.frames_drawn
             && !window.refreshing
             && !window.dirty_views.contains(&entity_id)
-            && !cx.entities.reads.changed(&self.reads)
+            && !cx
+                .entities
+                .reads
+                .changed(&self.reads, window.in_notified_view())
+    }
+
+    /// Whether it can be drawn from last frame around the views in it that changed: it was
+    /// drawn last frame, wasn't notified, and nothing it read itself changed.
+    fn spliceable(&self, entity_id: EntityId, window: &Window, cx: &App) -> bool {
+        self.drawn_in + 1 == window.frames_drawn
+            && !window.refreshing
+            && !window.notified_itself(entity_id)
+            && !cx
+                .entities
+                .reads
+                .changed(&self.own_reads, window.in_notified_view())
     }
 
     /// Draws it in this frame from what it drew last frame.
@@ -441,24 +497,68 @@ impl ViewElementState {
         window.reuse_prepaint(self.prepaint_range.clone());
         // The views drawn in it last frame were copied along with it: they can still be drawn
         // again on their own, from where they are now.
-        let (from, frame) = (self.prepaint_range.start.clone(), window.frames_drawn);
-        window.copied_element_states::<Option<ViewElementState>>(
-            states..window.accessed_element_states_len(),
-            |nested| {
-                if let Some(nested) = nested
-                    && nested.drawn_in + 1 == frame
-                {
-                    nested.prepaint_range = nested.prepaint_range.start.moved(&from, &start)
-                        ..nested.prepaint_range.end.moved(&from, &start);
-                    nested.drawn_in = frame;
-                }
-            },
-        );
+        move_copied_views(window, states, &self.prepaint_range.clone(), &start);
         self.prepaint_range = start..window.prepaint_index();
         self.drawn_in = window.frames_drawn;
-        cx.entities
-            .extend_accessed(self.reads.entities.iter().map(|(entity, _)| *entity));
-        cx.entities.reads.replay(&self.reads);
+        replay_reads(&self.reads, true, cx);
+    }
+}
+
+/// Moves the prepaint of the views drawn last frame in `range`, whose states were copied into
+/// this frame's accessed states since `states` along with it, to where its copy begins, `to`.
+fn move_copied_views(
+    window: &mut Window,
+    states: usize,
+    range: &Range<PrepaintStateIndex>,
+    to: &PrepaintStateIndex,
+) {
+    let frame = window.frames_drawn;
+    let from = &range.start;
+    window.copied_element_states::<Option<ViewElementState>>(
+        states..window.accessed_element_states_len(),
+        |nested| {
+            if let Some(nested) = nested
+                && nested.drawn_in + 1 == frame
+                && range.start.holds(&nested.prepaint_range, &range.end)
+            {
+                nested.prepaint_range = nested.prepaint_range.start.moved(from, to)
+                    ..nested.prepaint_range.end.moved(from, to);
+                nested.drawn_in = frame;
+            }
+        },
+    );
+}
+
+/// Like [`move_copied_views`], for paint.
+fn move_copied_paint(
+    window: &mut Window,
+    states: usize,
+    range: &Range<PaintIndex>,
+    to: &PaintIndex,
+) {
+    let from = &range.start;
+    window.copied_element_states::<Option<ViewElementState>>(
+        states..window.accessed_element_states_len(),
+        |nested| {
+            if let Some(nested) = nested
+                && range.start.holds(&nested.paint_range, &range.end)
+            {
+                nested.paint_range = nested.paint_range.start.moved(from, to)
+                    ..nested.paint_range.end.moved(from, to);
+            }
+        },
+    );
+}
+
+/// Counts `reads` as read again, by a view drawn from last frame: by a view nested in what's
+/// being recorded, or by the view being recorded itself.
+fn replay_reads(reads: &Reads, nested: bool, cx: &mut App) {
+    cx.entities
+        .extend_accessed(reads.entities.iter().map(|(entity, _)| *entity));
+    if nested {
+        cx.entities.reads.replay_nested(reads);
+    } else {
+        cx.entities.reads.replay_own(reads);
     }
 }
 
@@ -474,6 +574,240 @@ fn with_view_state<R>(
     })
 }
 
+/// A view nested in a view drawn from last frame, built again where it was.
+struct Gap {
+    global_id: GlobalElementId,
+    element: ViewElement<AnyView>,
+    layout_id: LayoutId,
+    request_layout: ViewElementRequestLayoutState,
+    prepaint: Option<(Bounds<Pixels>, DispatchNodeId, ViewElementPrepaintState)>,
+    rebuild: Rebuild,
+    /// Where it was drawn in last frame.
+    prepaint_range: Range<PrepaintStateIndex>,
+    paint_range: Range<PaintIndex>,
+}
+
+/// A view built for a splice that didn't happen, which its element takes over.
+struct Prebuilt {
+    element: ViewElement<AnyView>,
+    layout_id: LayoutId,
+    request_layout: ViewElementRequestLayoutState,
+}
+
+/// Leaves the gaps built for a splice that didn't happen for their elements to take over.
+fn keep_prebuilt(gaps: Vec<Gap>, window: &mut Window) {
+    for gap in gaps {
+        window.prebuilt_views.insert(
+            gap.global_id,
+            Box::new(Prebuilt {
+                element: gap.element,
+                layout_id: gap.layout_id,
+                request_layout: gap.request_layout,
+            }),
+        );
+    }
+}
+
+/// A view drawn from last frame around the views nested in it that are built again.
+struct Splice {
+    gaps: Vec<Gap>,
+    /// Where the kept layout nodes the gaps asked for again begin. See
+    /// [`Window::give_back_adopted_layout_nodes`].
+    adopted: usize,
+}
+
+/// Builds again, at their own layout nodes, the views in `nested` that changed, as they'd be
+/// built in the view around them, drawn from last frame. `None` when a view can't be built on
+/// its own, or asks for another layout than it had: the view around it is built after all.
+fn splice_layout(
+    nested: &[GlobalElementId],
+    range: &Range<PrepaintStateIndex>,
+    window: &mut Window,
+    cx: &mut App,
+) -> Option<Splice> {
+    let adopted = window.adopted_layout_nodes();
+    let mut gaps = Vec::new();
+    for global_id in nested {
+        let Some(ElementId::View(entity_id)) = global_id.0.last().cloned() else {
+            return None;
+        };
+        let frame = window.frames_drawn;
+        let dirty = window.dirty_views.contains(&entity_id);
+        let (prepaint_range, paint_range, layout_root, rebuild) = {
+            let reads = &cx.entities.reads;
+            let state = window
+                .element_state_mut::<Option<ViewElementState>>(global_id)?
+                .as_ref()?;
+            if state.drawn_in + 1 != frame {
+                return None;
+            }
+            if !dirty && !reads.changed(&state.reads, false) {
+                continue;
+            }
+            (
+                state.prepaint_range.clone(),
+                state.paint_range.clone(),
+                state.layout_root,
+                state.rebuild.clone()?,
+            )
+        };
+        rebuild.paint.as_ref()?;
+
+        let set_aside = window.set_inherited(global_id, &rebuild.prepaint);
+        let changes = window.layout_changes();
+        let mut element = ViewElement::new(rebuild.view.clone());
+        if let Some(style) = rebuild.cached_style.clone() {
+            element = element.cached(style);
+        }
+        let (layout_id, request_layout) = window
+            .with_layout_path_entry(rebuild.layout_entry.clone(), |window| {
+                element.request_layout(Some(global_id), None, window, cx)
+            });
+        window.settle_adopted_layout(cx);
+        let same_layout = rebuild.cached_style.is_some()
+            || (Some(layout_id) == layout_root && window.layout_changes() == changes);
+        window.put_back(set_aside);
+        gaps.push(Gap {
+            global_id: global_id.clone(),
+            element,
+            layout_id,
+            request_layout,
+            prepaint: None,
+            rebuild,
+            prepaint_range,
+            paint_range,
+        });
+        if !same_layout {
+            keep_prebuilt(gaps, window);
+            return None;
+        }
+    }
+    // What it defers is drawn on its own after everything, so a view in it that changed
+    // wouldn't be built again: what defers is built after all.
+    let deferred = range.start.deferred_draws_between(&range.end)
+        - gaps
+            .iter()
+            .map(|gap| {
+                gap.prepaint_range
+                    .start
+                    .deferred_draws_between(&gap.prepaint_range.end)
+            })
+            .sum::<usize>();
+    if deferred > 0 {
+        keep_prebuilt(gaps, window);
+        return None;
+    }
+    Some(Splice { gaps, adopted })
+}
+
+/// Prepaints the view whose state is `state`, drawn from last frame around `splice`'s gaps.
+fn splice_prepaint(
+    state: &mut ViewElementState,
+    splice: &mut Splice,
+    window: &mut Window,
+    cx: &mut App,
+) {
+    let start = window.prepaint_index();
+    let mut open = OpenCopy::default();
+    let mut cursor = state.prepaint_range.start.clone();
+    let gap_ids: FxHashSet<GlobalElementId> = splice
+        .gaps
+        .iter()
+        .map(|gap| gap.global_id.clone())
+        .collect();
+    replay_reads(&state.own_reads, false, cx);
+    // Last frame's drawing between the gaps holds the other views nested in it, as they were.
+    let mut copy = |range: Range<PrepaintStateIndex>, open: &mut OpenCopy, window: &mut Window| {
+        let to = window.prepaint_index();
+        let states = window.accessed_element_states_len();
+        window.copy_prepaint_stretch(range.clone(), open);
+        move_copied_views(window, states, &range, &to);
+    };
+    for gap in &mut splice.gaps {
+        copy(
+            cursor.clone()..gap.prepaint_range.start.clone(),
+            &mut open,
+            window,
+        );
+        // The gap hangs off its element's own node, pushed just before the view began.
+        let node = gap.prepaint_range.start.element_node();
+        let copied = window.open_copy_down_to(node, &mut open);
+        let set_aside = window.set_inherited(&gap.global_id, &gap.rebuild.prepaint);
+        let node = copied.unwrap_or_else(|| window.push_dispatch_node());
+        let bounds = window.layout_bounds(gap.layout_id);
+        let prepaint = window.with_layout_direction_context(gap.layout_id, |window| {
+            gap.element.prepaint(
+                Some(&gap.global_id),
+                None,
+                bounds,
+                &mut gap.request_layout,
+                window,
+                cx,
+            )
+        });
+        if copied.is_none() {
+            window.pop_dispatch_node();
+        }
+        window.put_back(set_aside);
+        gap.prepaint = Some((bounds, node, prepaint));
+        cursor = gap.prepaint_range.end.clone();
+    }
+    copy(cursor..state.prepaint_range.end.clone(), &mut open, window);
+    window.close_open_copy(&mut open);
+
+    // The views copied were drawn again from last frame, as nested.
+    for id in state.nested.iter().filter(|id| !gap_ids.contains(id)) {
+        if let Some(Some(nested)) = window.element_state_mut::<Option<ViewElementState>>(id) {
+            let reads = nested.reads.clone();
+            replay_reads(&reads, true, cx);
+        }
+    }
+    state.prepaint_range = start..window.prepaint_index();
+    state.drawn_in = window.frames_drawn;
+}
+
+/// Paints the view [`splice_prepaint`] prepainted: last frame's paint, copied around the gaps,
+/// and the gaps painted where they were.
+fn splice_paint(
+    state: &mut ViewElementState,
+    splice: &mut Splice,
+    window: &mut Window,
+    cx: &mut App,
+) {
+    let start = window.paint_index();
+    let mut cursor = state.paint_range.start.clone();
+    let copy = |range: Range<PaintIndex>, window: &mut Window| {
+        let to = window.paint_index();
+        let states = window.accessed_element_states_len();
+        window.reuse_paint(range.clone());
+        move_copied_paint(window, states, &range, &to);
+    };
+    for gap in &mut splice.gaps {
+        copy(cursor.clone()..gap.paint_range.start.clone(), window);
+        let (bounds, node, prepaint) = gap.prepaint.as_mut().expect("gaps are prepainted first");
+        let inherited = gap
+            .rebuild
+            .paint
+            .as_ref()
+            .expect("checked as it was laid out");
+        let set_aside = window.set_inherited(&gap.global_id, inherited);
+        window.set_active_dispatch_node(*node);
+        gap.element.paint(
+            Some(&gap.global_id),
+            None,
+            *bounds,
+            &mut gap.request_layout,
+            prepaint,
+            window,
+            cx,
+        );
+        window.put_back(set_aside);
+        cursor = gap.paint_range.end.clone();
+    }
+    copy(cursor..state.paint_range.end.clone(), window);
+    state.paint_range = start..window.paint_index();
+}
+
 /// The state that a [`ViewElement`] passes from `request_layout` to `prepaint` and `paint`.
 ///
 /// It holds the view's rendered element until prepaint takes it, and what rendering it read.
@@ -483,13 +817,15 @@ pub struct ViewElementRequestLayoutState {
     element: Option<AnyElement>,
     detached_layout_id: Option<LayoutId>,
     /// What rendering it and asking for its layout read.
-    reads: Reads,
-    /// The layout node of a view drawn from last frame when unchanged, laid out with the
-    /// elements around it.
+    reads: Option<Recorded>,
+    /// The layout node of a view that keeps what it drew, laid out with the elements around it.
     layout_id: Option<LayoutId>,
-    /// Where such a view stands among the elements asking for layout, when its layout was kept
-    /// from last frame without rendering it, to build it again at the nodes it kept.
-    kept_at: Option<LayoutPathEntry>,
+    /// Where it stood among the elements asking for layout.
+    layout_entry: Option<LayoutPathEntry>,
+    /// The views nested in it built again, when it's drawn from last frame around them.
+    splice: Option<Splice>,
+    /// The view, built already for a splice that didn't happen.
+    prebuilt: Option<Box<Prebuilt>>,
 }
 
 /// The state that a [`ViewElement`] passes from `prepaint` to `paint`.
@@ -499,6 +835,10 @@ pub struct ViewElementPrepaintState {
     element: Option<AnyElement>,
     /// Whether it keeps what it drew for the next frame.
     kept: bool,
+    /// The views nested in it built again, when it's drawn from last frame around them.
+    splice: Option<Splice>,
+    /// What the view built already prepainted.
+    prebuilt: Option<Box<ViewElementPrepaintState>>,
 }
 
 #[derive(Default)]
@@ -515,6 +855,17 @@ struct ViewElementCacheKey {
     direction: ResolvedDirection,
     unicode_bidi: UnicodeBidi,
     rem_size: Pixels,
+}
+
+/// What a recording read, together with what another one did.
+fn union_recorded(a: Option<Recorded>, b: Recorded) -> Recorded {
+    match a {
+        Some(a) => Recorded {
+            all: a.all.union(&b.all),
+            own: a.own.union(&b.own),
+        },
+        None => b,
+    }
 }
 
 impl<V: View> Element for ViewElement<V> {
@@ -546,8 +897,25 @@ impl<V: View> Element for ViewElement<V> {
         cx: &mut App,
     ) -> (LayoutId, Self::RequestLayoutState) {
         let entity_id = self.entity_id;
+        if let Some(global_id) = global_id
+            && let Some(prebuilt) = window.prebuilt_views.remove(global_id)
+            && let Ok(prebuilt) = prebuilt.downcast::<Prebuilt>()
+        {
+            // What it read was recorded in a splice that didn't happen.
+            if let Some(reads) = prebuilt.request_layout.reads.as_ref() {
+                cx.entities.reads.replay_nested(&reads.all);
+            }
+            return (
+                prebuilt.layout_id,
+                ViewElementRequestLayoutState {
+                    prebuilt: Some(prebuilt),
+                    ..Default::default()
+                },
+            );
+        }
         let request_layout = |window: &mut Window| {
             let caching_disabled = window.is_inspector_picking(cx);
+            let layout_entry = window.layout_path_entry();
 
             if let (Some(entity_id), Some(style)) = (
                 entity_id,
@@ -570,10 +938,10 @@ impl<V: View> Element for ViewElement<V> {
                 });
 
                 if !known || !unchanged {
-                    let mark = cx.entities.reads.mark();
+                    let recording = cx.entities.reads.begin();
                     let mut element = render_view(self.view.take().unwrap(), window, cx);
                     let detached_layout_id = element.request_layout(window, cx);
-                    let reads = cx.entities.reads.since(mark);
+                    let reads = cx.entities.reads.end(recording);
                     window.set_layout_logical_children(
                         layout_id,
                         std::slice::from_ref(&detached_layout_id),
@@ -584,7 +952,8 @@ impl<V: View> Element for ViewElement<V> {
                         ViewElementRequestLayoutState {
                             element: Some(element),
                             detached_layout_id: Some(detached_layout_id),
-                            reads,
+                            reads: Some(reads),
+                            layout_entry,
                             ..Default::default()
                         },
                     );
@@ -592,7 +961,13 @@ impl<V: View> Element for ViewElement<V> {
 
                 window.set_layout_auto_direction_hint(layout_id, contribution);
 
-                return (layout_id, ViewElementRequestLayoutState::default());
+                return (
+                    layout_id,
+                    ViewElementRequestLayoutState {
+                        layout_entry,
+                        ..Default::default()
+                    },
+                );
             }
 
             // Accessibility trees are built anew every frame, from every element.
@@ -605,35 +980,68 @@ impl<V: View> Element for ViewElement<V> {
                     .as_ref()
                     .is_some_and(|view| view.depends_only_on_reads())
             {
-                let kept = with_view_state(global_id.unwrap(), window, |state, window| {
+                enum Plan {
+                    Keep(LayoutId),
+                    Splice(LayoutId, Rc<[GlobalElementId]>, Range<PrepaintStateIndex>),
+                }
+                let plan = with_view_state(global_id.unwrap(), window, |state, window| {
                     let state = state.as_ref()?;
-                    if !state.unchanged(entity_id, window, cx) {
-                        return None;
-                    }
                     let root = state.layout_root?;
-                    window.keep_layout_subtree(root).then_some(root)
+                    if state.unchanged(entity_id, window, cx) {
+                        Some(Plan::Keep(root))
+                    } else if state.spliceable(entity_id, window, cx) && state.rebuild.is_some() {
+                        Some(Plan::Splice(
+                            root,
+                            state.nested.clone(),
+                            state.prepaint_range.clone(),
+                        ))
+                    } else {
+                        None
+                    }
                 });
-                if let Some(root) = kept {
-                    return (
-                        root,
-                        ViewElementRequestLayoutState {
-                            layout_id: Some(root),
-                            kept_at: window.layout_path_entry(),
-                            ..Default::default()
-                        },
-                    );
+                match plan {
+                    Some(Plan::Keep(root)) if window.keep_layout_subtree(root) => {
+                        return (
+                            root,
+                            ViewElementRequestLayoutState {
+                                layout_id: Some(root),
+                                layout_entry,
+                                ..Default::default()
+                            },
+                        );
+                    }
+                    Some(Plan::Splice(root, nested, range)) if window.keep_layout_subtree(root) => {
+                        let recording = cx.entities.reads.begin();
+                        let splice = splice_layout(&nested, &range, window, cx);
+                        let reads = cx.entities.reads.end(recording);
+                        if let Some(splice) = splice {
+                            return (
+                                root,
+                                ViewElementRequestLayoutState {
+                                    layout_id: Some(root),
+                                    layout_entry,
+                                    reads: Some(reads),
+                                    splice: Some(splice),
+                                    ..Default::default()
+                                },
+                            );
+                        }
+                        // Built after all, at the nodes it kept: its gaps' are new.
+                    }
+                    _ => {}
                 }
 
-                let mark = cx.entities.reads.mark();
+                let recording = cx.entities.reads.begin();
                 let mut element = render_view(self.view.take().unwrap(), window, cx);
                 let layout_id = element.request_layout(window, cx);
-                let reads = cx.entities.reads.since(mark);
+                let reads = cx.entities.reads.end(recording);
                 return (
                     layout_id,
                     ViewElementRequestLayoutState {
                         element: Some(element),
-                        reads,
+                        reads: Some(reads),
                         layout_id: Some(layout_id),
+                        layout_entry,
                         ..Default::default()
                     },
                 );
@@ -670,6 +1078,22 @@ impl<V: View> Element for ViewElement<V> {
         window: &mut Window,
         cx: &mut App,
     ) -> ViewElementPrepaintState {
+        if let Some(prebuilt) = request_layout.prebuilt.as_mut() {
+            let prepaint = prebuilt.element.prepaint(
+                global_id,
+                None,
+                bounds,
+                &mut prebuilt.request_layout,
+                window,
+                cx,
+            );
+            return ViewElementPrepaintState {
+                element: None,
+                kept: false,
+                splice: None,
+                prebuilt: Some(Box::new(prepaint)),
+            };
+        }
         let Some(entity_id) = self.entity_id else {
             // Stateless path: just prepaint the element.
             window.with_id(
@@ -685,6 +1109,8 @@ impl<V: View> Element for ViewElement<V> {
             return ViewElementPrepaintState {
                 element: request_layout.element.take(),
                 kept: false,
+                splice: None,
+                prebuilt: None,
             };
         };
 
@@ -700,10 +1126,18 @@ impl<V: View> Element for ViewElement<V> {
                 return ViewElementPrepaintState {
                     element: Some(element),
                     kept: false,
+                    splice: None,
+                    prebuilt: None,
                 };
             }
 
-            with_view_state(global_id.unwrap(), window, |state, window| {
+            let global_id = global_id.unwrap();
+            if let Some(nested_in) = window.view_children.last_mut() {
+                nested_in.push(global_id.clone());
+            }
+            let inherited = window.inherited();
+
+            with_view_state(global_id, window, |state, window| {
                 let cache_key = ViewElementCacheKey {
                     bounds,
                     content_mask: window.content_mask(),
@@ -713,7 +1147,29 @@ impl<V: View> Element for ViewElement<V> {
                     rem_size: window.rem_size(),
                 };
 
-                if request_layout.element.is_none()
+                if let Some(mut splice) = request_layout.splice.take() {
+                    if let Some(state) = state.as_mut()
+                        && state.cache_key == cache_key
+                    {
+                        let recording = cx.entities.reads.begin();
+                        splice_prepaint(state, &mut splice, window, cx);
+                        let reads = union_recorded(
+                            request_layout.reads.take(),
+                            cx.entities.reads.end(recording),
+                        );
+                        state.reads = reads.all;
+                        state.own_reads = state.own_reads.union(&reads.own);
+                        return ViewElementPrepaintState {
+                            element: None,
+                            kept: true,
+                            splice: Some(splice),
+                            prebuilt: None,
+                        };
+                    }
+                    // It moved: built after all, at the nodes it kept, its gaps' included.
+                    window.give_back_adopted_layout_nodes(splice.adopted);
+                    request_layout.reads = None;
+                } else if request_layout.element.is_none()
                     && let Some(state) = state.as_mut()
                     && state.cache_key == cache_key
                     && state.unchanged(entity_id, window, cx)
@@ -722,11 +1178,14 @@ impl<V: View> Element for ViewElement<V> {
                     return ViewElementPrepaintState {
                         element: None,
                         kept: true,
+                        splice: None,
+                        prebuilt: None,
                     };
                 }
 
                 let prepaint_start = window.prepaint_index();
-                let mark = cx.entities.reads.mark();
+                let recording = cx.entities.reads.begin();
+                window.view_children.push(Vec::new());
                 let mut layout_root = request_layout.layout_id;
                 let element = if cached {
                     let refreshing = mem::replace(&mut window.refreshing, true);
@@ -741,7 +1200,7 @@ impl<V: View> Element for ViewElement<V> {
                         let contribution =
                             window.layout_auto_direction_contribution(detached_layout_id);
                         window.with_element_state::<ViewDirectionState, _>(
-                            global_id.unwrap(),
+                            global_id,
                             |_state, _window| {
                                 (
                                     (),
@@ -764,11 +1223,10 @@ impl<V: View> Element for ViewElement<V> {
                     // nodes it kept, which were laid out where it is now.
                     let changes = window.layout_changes();
                     let mut element = render_view(self.view.take().unwrap(), window, cx);
-                    let layout_id = match request_layout.kept_at.take() {
-                        Some(entry) => window
-                            .with_layout_path_entry(entry, |window| {
-                                element.request_layout(window, cx)
-                            }),
+                    let layout_id = match request_layout.layout_entry.clone() {
+                        Some(entry) => window.with_layout_path_entry(entry, |window| {
+                            element.request_layout(window, cx)
+                        }),
                         None => element.request_layout(window, cx),
                     };
                     window.settle_adopted_layout(cx);
@@ -785,21 +1243,43 @@ impl<V: View> Element for ViewElement<V> {
                     element.prepaint(window, cx);
                     element
                 };
-                let reads = request_layout
-                    .reads
-                    .union(&cx.entities.reads.since(mark));
+                let nested: Rc<[GlobalElementId]> =
+                    window.view_children.pop().unwrap_or_default().into();
+                let reads = union_recorded(
+                    request_layout.reads.take(),
+                    cx.entities.reads.end(recording),
+                );
+                let rebuild = match (
+                    self.view_handle.take(),
+                    request_layout.layout_entry.take(),
+                    inherited,
+                ) {
+                    (Some(view), Some(layout_entry), Some(prepaint)) => Some(Rebuild {
+                        view,
+                        cached_style: self.cached_style.clone(),
+                        layout_entry,
+                        prepaint,
+                        paint: None,
+                    }),
+                    _ => None,
+                };
 
                 *state = Some(ViewElementState {
                     prepaint_range: prepaint_start..window.prepaint_index(),
                     paint_range: PaintIndex::default()..PaintIndex::default(),
                     cache_key,
-                    reads,
+                    reads: reads.all,
+                    own_reads: reads.own,
                     drawn_in: window.frames_drawn,
                     layout_root: if cached { None } else { layout_root },
+                    nested,
+                    rebuild,
                 });
                 ViewElementPrepaintState {
                     element: Some(element),
                     kept: true,
+                    splice: None,
+                    prebuilt: None,
                 }
             })
         })
@@ -809,12 +1289,26 @@ impl<V: View> Element for ViewElement<V> {
         &mut self,
         global_id: Option<&GlobalElementId>,
         _inspector_id: Option<&InspectorElementId>,
-        _bounds: Bounds<Pixels>,
-        _request_layout: &mut Self::RequestLayoutState,
+        bounds: Bounds<Pixels>,
+        request_layout: &mut Self::RequestLayoutState,
         prepaint: &mut Self::PrepaintState,
         window: &mut Window,
         cx: &mut App,
     ) {
+        if let (Some(prebuilt), Some(prebuilt_prepaint)) =
+            (request_layout.prebuilt.as_mut(), prepaint.prebuilt.as_mut())
+        {
+            prebuilt.element.paint(
+                global_id,
+                None,
+                bounds,
+                &mut prebuilt.request_layout,
+                prebuilt_prepaint,
+                window,
+                cx,
+            );
+            return;
+        }
         let Some(entity_id) = self.entity_id else {
             // Stateless path: just paint the element.
             window.with_id(
@@ -831,13 +1325,24 @@ impl<V: View> Element for ViewElement<V> {
                 prepaint.element.as_mut().unwrap().paint(window, cx);
                 return;
             }
+            let inherited = window.inherited();
             with_view_state(global_id.unwrap(), window, |state, window| {
                 let state = state
                     .as_mut()
                     .expect("a view keeps its state from prepaint to paint");
+                if let Some(rebuild) = state.rebuild.as_mut() {
+                    rebuild.paint = inherited;
+                }
                 let paint_start = window.paint_index();
+                if let Some(splice) = prepaint.splice.as_mut() {
+                    let recording = cx.entities.reads.begin();
+                    splice_paint(state, splice, window, cx);
+                    let reads = cx.entities.reads.end(recording);
+                    state.reads = state.reads.union(&reads.all);
+                    return;
+                }
                 if let Some(element) = prepaint.element.as_mut() {
-                    let mark = cx.entities.reads.mark();
+                    let recording = cx.entities.reads.begin();
                     if self.cached_style.is_some() {
                         let refreshing = mem::replace(&mut window.refreshing, true);
                         element.paint(window, cx);
@@ -845,20 +1350,13 @@ impl<V: View> Element for ViewElement<V> {
                     } else {
                         element.paint(window, cx);
                     }
-                    state.reads = state.reads.union(&cx.entities.reads.since(mark));
+                    let reads = cx.entities.reads.end(recording);
+                    state.reads = state.reads.union(&reads.all);
+                    state.own_reads = state.own_reads.union(&reads.own);
                 } else {
                     let states = window.accessed_element_states_len();
                     window.reuse_paint(state.paint_range.clone());
-                    let from = state.paint_range.start.clone();
-                    window.copied_element_states::<Option<ViewElementState>>(
-                        states..window.accessed_element_states_len(),
-                        |nested| {
-                            if let Some(nested) = nested {
-                                nested.paint_range = nested.paint_range.start.moved(&from, &paint_start)
-                                    ..nested.paint_range.end.moved(&from, &paint_start);
-                            }
-                        },
-                    );
+                    move_copied_paint(window, states, &state.paint_range.clone(), &paint_start);
                 }
                 state.paint_range = paint_start..window.paint_index();
             });

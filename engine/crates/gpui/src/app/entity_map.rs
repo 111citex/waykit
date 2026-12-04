@@ -145,7 +145,7 @@ impl EntityMap {
         let mut accessed_entities = self.accessed_entities.get_mut();
         accessed_entities.insert(pointer.entity_id);
         // Changed, then read: what it writes as it is built is no change to itself.
-        self.reads.entity_changed(pointer.entity_id);
+        self.reads.entity_leased(pointer.entity_id);
         self.reads.entity_read(pointer.entity_id);
 
         let entity = Some(

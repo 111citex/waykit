@@ -77,7 +77,9 @@ use crate::profiler;
 
 pub(crate) mod a11y;
 mod prompts;
+mod splice;
 mod stats;
+pub(crate) use splice::{Inherited, OpenCopy};
 pub use stats::{FrameRecord, ViewRecord, WindowStats};
 
 use a11y::A11y;
@@ -1262,6 +1264,24 @@ impl DebugBounds {
 }
 
 impl PrepaintStateIndex {
+    /// Whether `range` lies between this index and `end`.
+    pub(crate) fn holds(&self, range: &Range<Self>, end: &Self) -> bool {
+        self.accessed_element_states_index <= range.start.accessed_element_states_index
+            && range.end.accessed_element_states_index <= end.accessed_element_states_index
+            && self.dispatch_tree_index <= range.start.dispatch_tree_index
+            && range.end.dispatch_tree_index <= end.dispatch_tree_index
+    }
+
+    /// How many deferred draws were left from here to `end`.
+    pub(crate) fn deferred_draws_between(&self, end: &Self) -> usize {
+        end.deferred_draws_index - self.deferred_draws_index
+    }
+
+    /// The dispatch node an element pushed just before its prepaint began here.
+    pub(crate) fn element_node(&self) -> DispatchNodeId {
+        DispatchNodeId::new(self.dispatch_tree_index - 1)
+    }
+
     /// Where this index, within a stretch of last frame that began at `from`, is in the copy
     /// of that stretch that begins at `to`.
     pub(crate) fn moved(&self, from: &Self, to: &Self) -> Self {
@@ -1298,6 +1318,14 @@ impl PrepaintStateIndex {
 }
 
 impl PaintIndex {
+    /// Whether `range` lies between this index and `end`.
+    pub(crate) fn holds(&self, range: &Range<Self>, end: &Self) -> bool {
+        self.accessed_element_states_index <= range.start.accessed_element_states_index
+            && range.end.accessed_element_states_index <= end.accessed_element_states_index
+            && self.scene_index <= range.start.scene_index
+            && range.end.scene_index <= end.scene_index
+    }
+
     /// Where this index, within a stretch of last frame that began at `from`, is in the copy
     /// of that stretch that begins at `to`.
     pub(crate) fn moved(&self, from: &Self, to: &Self) -> Self {
@@ -1592,6 +1620,14 @@ pub struct Window {
     pub(crate) refresh_after_frame: bool,
     /// Views that asked for an animation frame while they were drawn.
     animating: RefCell<FxHashSet<EntityId>>,
+    /// The views dirty for themselves this frame, not only because a view in them is.
+    pub(crate) notified_views: FxHashSet<EntityId>,
+    /// For each view being built, innermost last, the views drawn in it that keep what they
+    /// drew, in the order they were drawn.
+    pub(crate) view_children: Vec<Vec<GlobalElementId>>,
+    /// Views built for a splice that didn't happen, for their elements to take over as the view
+    /// around them is built after all.
+    pub(crate) prebuilt_views: FxHashMap<GlobalElementId, Box<dyn Any>>,
     /// What every view may read of the window, as it was last frame. When it differs, everything is
     /// built again.
     drawn_with: Option<DrawnWith>,
@@ -2402,6 +2438,9 @@ impl Window {
             drawn_with: None,
             refresh_after_frame: false,
             animating: RefCell::default(),
+            notified_views: FxHashSet::default(),
+            view_children: Vec::new(),
+            prebuilt_views: FxHashMap::default(),
             transactions: 0,
             row_is_pinned: false,
             keep_rows: !std::env::var("GPUI_KEEP_ROWS").is_ok_and(|value| value == "0"),
@@ -2468,7 +2507,11 @@ impl PixelMode {
 
 /// The least and most a window can be zoomed.
 pub(crate) fn clamp_zoom(zoom: f32) -> f32 {
-    if zoom.is_finite() { zoom.clamp(0.25, 5.) } else { 1. }
+    if zoom.is_finite() {
+        zoom.clamp(0.25, 5.)
+    } else {
+        1.
+    }
 }
 
 /// Indicates which region of the window is visible. Content falling outside of this mask will not be
@@ -2920,7 +2963,8 @@ impl Window {
     /// surface be moved out of others' exclusive zones, and -1 ignores reserved
     /// space and may extend under other surfaces. (Wayland layer-shell windows only)
     pub fn set_exclusive_zone(&self, zone: Pixels) {
-        self.platform_window.set_exclusive_zone(self.to_system(zone));
+        self.platform_window
+            .set_exclusive_zone(self.to_system(zone));
     }
 
     /// Set which anchored edge a layer-shell surface's exclusive zone applies to.
@@ -3743,6 +3787,7 @@ impl Window {
 
         self.invalidate_entities();
         for view in self.animating.take() {
+            self.notified_views.insert(view);
             self.mark_view_dirty(view);
         }
         self.frames_drawn += 1;
@@ -3772,6 +3817,7 @@ impl Window {
             .map(|layer| layer.view)
             .collect();
         for view in moved_views {
+            self.notified_views.insert(view);
             self.mark_view_dirty(view);
         }
         cx.entities.clear_accessed();
@@ -3811,6 +3857,10 @@ impl Window {
             }
         }
         self.dirty_views.clear();
+        self.notified_views.clear();
+        debug_assert!(self.view_children.is_empty());
+        self.view_children.clear();
+        self.prebuilt_views.clear();
         cx.entities.reads.end_frame();
         self.next_frame.window_active = self.active.get();
 
@@ -3943,6 +3993,7 @@ impl Window {
     fn invalidate_entities(&mut self) {
         let mut views = self.invalidator.take_views();
         for entity in views.drain() {
+            self.notified_views.insert(entity);
             self.mark_view_dirty(entity);
         }
         self.invalidator.replace_views(views);
@@ -4365,18 +4416,16 @@ impl Window {
         mut f: impl FnMut(&mut S),
     ) {
         let type_id = TypeId::of::<S>();
-        for key in &self.next_frame.accessed_element_states[range] {
-            if key.1 != type_id {
-                continue;
-            }
-            // Not visited this frame, so still with last frame's states.
-            if let Some(state) = self
-                .rendered_frame
-                .element_states
-                .get_mut(key)
-                .and_then(|state| state.inner.downcast_mut::<Option<S>>())
-                .and_then(Option::as_mut)
-            {
+        let keys: Vec<GlobalElementId> = {
+            let mut seen = FxHashSet::default();
+            self.next_frame.accessed_element_states[range]
+                .iter()
+                .filter(|key| key.1 == type_id && seen.insert(key.0.clone()))
+                .map(|key| key.0.clone())
+                .collect()
+        };
+        for id in keys {
+            if let Some(state) = self.element_state_mut::<S>(&id) {
                 f(state);
             }
         }
@@ -9241,9 +9290,9 @@ pub fn outline(
 #[cfg(test)]
 mod pointer_tests;
 #[cfg(test)]
-mod zoom_tests;
-#[cfg(test)]
 mod retention_tests;
+#[cfg(test)]
+mod zoom_tests;
 
 #[cfg(test)]
 mod tests {

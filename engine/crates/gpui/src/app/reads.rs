@@ -10,6 +10,16 @@
 //! fingerprint of each one its elements tracked, taken when they were painted, and is changed
 //! when one differs.
 //!
+//! A view's stretch of the log holds what the views nested in it read too. Each nested view's
+//! own stretch is noted as it ends, so what a view read itself can be told from what views in
+//! it read: a view that read nothing that changed itself can be drawn from last frame around
+//! the views in it that changed.
+//!
+//! An entity updated outside drawing without being notified, as every `cx.observe` or
+//! `cx.subscribe` handler updates its subscriber whether it cares or not, only counts as
+//! changed for views drawn inside a view that was notified, which is built again anyway. Notified,
+//! or updated while a window draws, it counts as changed for every view that read it.
+//!
 //! A view that writes what it reads as it is built, as every view does to itself while it
 //! renders, reads it again after its write, so it is not changed by its own writes.
 //!
@@ -90,10 +100,26 @@ impl Reads {
             return self.clone();
         }
         Reads {
-            entities: latest(self.entities.iter().chain(other.entities.iter()).copied().collect()),
-            globals: latest(self.globals.iter().chain(other.globals.iter()).copied().collect()),
+            entities: latest(
+                self.entities
+                    .iter()
+                    .chain(other.entities.iter())
+                    .copied()
+                    .collect(),
+            ),
+            globals: latest(
+                self.globals
+                    .iter()
+                    .chain(other.globals.iter())
+                    .copied()
+                    .collect(),
+            ),
             states: latest_states(
-                self.states.iter().chain(other.states.iter()).cloned().collect(),
+                self.states
+                    .iter()
+                    .chain(other.states.iter())
+                    .cloned()
+                    .collect(),
             ),
         }
     }
@@ -114,6 +140,20 @@ fn latest<K: Copy + Ord>(mut items: Vec<(K, u64)>) -> Rc<[(K, u64)]> {
     items.into()
 }
 
+/// A stretch of the log being recorded for a view. See [`ReadLog::begin`].
+#[must_use]
+pub(crate) struct Recording {
+    mark: ReadMark,
+}
+
+/// What a recorded stretch read.
+pub(crate) struct Recorded {
+    /// Everything, the views nested in it included.
+    pub all: Reads,
+    /// What it read itself, outside the views nested in it.
+    pub own: Reads,
+}
+
 /// Where a window's log stood when a stretch of drawing began.
 #[derive(Clone, Copy, Default)]
 pub(crate) struct ReadMark {
@@ -129,9 +169,13 @@ pub(crate) struct ReadLog {
     entities: RefCell<Vec<(EntityId, u64)>>,
     globals: RefCell<Vec<(TypeId, u64)>>,
     states: RefCell<Vec<(TrackedState, u64)>>,
+    /// For each recording open, innermost last, the stretches the recordings nested in it took.
+    open: RefCell<Vec<Vec<(ReadMark, ReadMark)>>>,
     /// Counts changes. Every change is stamped with the count after it.
     count: u64,
     entity_changes: FxHashMap<EntityId, u64>,
+    /// When each entity was last updated outside drawing, without being notified.
+    entity_updates: FxHashMap<EntityId, u64>,
     global_changes: TypeIdHashMap<u64>,
 }
 
@@ -141,6 +185,7 @@ impl ReadLog {
         self.entities.get_mut().clear();
         self.globals.get_mut().clear();
         self.states.get_mut().clear();
+        self.open.get_mut().clear();
         self.logging.set(true);
     }
 
@@ -185,6 +230,16 @@ impl ReadLog {
         self.entity_changes.insert(entity, self.count);
     }
 
+    /// Notes `entity` updated: changed if a window is drawing, updated otherwise.
+    pub fn entity_leased(&mut self, entity: EntityId) {
+        if self.logging.get() {
+            self.entity_changed(entity);
+        } else {
+            self.count += 1;
+            self.entity_updates.insert(entity, self.count);
+        }
+    }
+
     pub fn global_changed(&mut self, global: TypeId) {
         self.count += 1;
         self.global_changes.insert(global, self.count);
@@ -192,6 +247,7 @@ impl ReadLog {
 
     pub fn entity_dropped(&mut self, entity: EntityId) {
         self.entity_changes.remove(&entity);
+        self.entity_updates.remove(&entity);
     }
 
     pub fn mark(&self) -> ReadMark {
@@ -203,33 +259,116 @@ impl ReadLog {
     }
 
     /// What was read since `mark`.
-    pub fn since(&self, mark: ReadMark) -> Reads {
+    #[cfg(test)]
+    fn since(&self, mark: ReadMark) -> Reads {
+        self.between(mark, self.mark(), &[])
+    }
+
+    /// Starts recording a view's stretch, nested in any recording open.
+    pub fn begin(&self) -> Recording {
+        self.open.borrow_mut().push(Vec::new());
+        Recording { mark: self.mark() }
+    }
+
+    /// Ends the innermost recording, which is `recording`.
+    pub fn end(&self, recording: Recording) -> Recorded {
+        let nested = self.open.borrow_mut().pop().unwrap_or_default();
+        let end = self.mark();
+        let recorded = Recorded {
+            all: self.between(recording.mark, end, &[]),
+            own: self.between(recording.mark, end, &nested),
+        };
+        self.nested_stretch(recording.mark, end);
+        recorded
+    }
+
+    /// Notes a stretch as nested in the innermost recording open.
+    fn nested_stretch(&self, start: ReadMark, end: ReadMark) {
+        if let Some(parent) = self.open.borrow_mut().last_mut() {
+            parent.push((start, end));
+        }
+    }
+
+    /// What was read from `start` to `end`, but in `skip`.
+    fn between(&self, start: ReadMark, end: ReadMark, skip: &[(ReadMark, ReadMark)]) -> Reads {
+        fn pick<T: Clone>(
+            log: &[T],
+            range: (usize, usize),
+            skip: impl Iterator<Item = (usize, usize)>,
+        ) -> Vec<T> {
+            let (start, end) = (range.0.min(log.len()), range.1.min(log.len()));
+            let mut picked = Vec::with_capacity(end - start);
+            let mut at = start;
+            for (from, to) in skip {
+                let (from, to) = (from.clamp(at, end), to.clamp(at, end));
+                picked.extend_from_slice(&log[at..from]);
+                at = to;
+            }
+            picked.extend_from_slice(&log[at..end]);
+            picked
+        }
         let entities = self.entities.borrow();
         let globals = self.globals.borrow();
         let states = self.states.borrow();
         Reads {
-            entities: latest(entities[mark.entities.min(entities.len())..].to_vec()),
-            globals: latest(globals[mark.globals.min(globals.len())..].to_vec()),
-            states: latest_states(states[mark.states.min(states.len())..].to_vec()),
+            entities: latest(pick(
+                &entities,
+                (start.entities, end.entities),
+                skip.iter().map(|(a, b)| (a.entities, b.entities)),
+            )),
+            globals: latest(pick(
+                &globals,
+                (start.globals, end.globals),
+                skip.iter().map(|(a, b)| (a.globals, b.globals)),
+            )),
+            states: latest_states(pick(
+                &states,
+                (start.states, end.states),
+                skip.iter().map(|(a, b)| (a.states, b.states)),
+            )),
         }
     }
 
-    /// Logs `reads` again, for something drawn from last frame inside a stretch being logged.
-    pub fn replay(&self, reads: &Reads) {
+    /// Logs `reads` again, for something drawn from last frame.
+    fn replay(&self, reads: &Reads) {
         if self.logging.get() {
-            self.entities.borrow_mut().extend_from_slice(&reads.entities);
+            self.entities
+                .borrow_mut()
+                .extend_from_slice(&reads.entities);
             self.globals.borrow_mut().extend_from_slice(&reads.globals);
             self.states.borrow_mut().extend_from_slice(&reads.states);
         }
     }
 
-    /// Whether anything in `reads` changed after it was read.
-    pub fn changed(&self, reads: &Reads) -> bool {
+    /// Logs again what a view drawn from last frame read, as nested in the recording open.
+    pub fn replay_nested(&self, reads: &Reads) {
+        let start = self.mark();
+        self.replay(reads);
+        self.nested_stretch(start, self.mark());
+    }
+
+    /// Logs again what the view being recorded read itself last frame.
+    pub fn replay_own(&self, reads: &Reads) {
+        self.replay(reads);
+    }
+
+    /// Whether anything in `reads` changed after it was read, for a view inside a view that
+    /// was notified when `in_notified`.
+    pub fn changed(&self, reads: &Reads, in_notified: bool) -> bool {
         reads.entities.iter().any(|(entity, read_at)| {
             // An entity changed and dropped since is not drawn any more by what read it.
-            self.entity_changes.get(entity).is_some_and(|at| at > read_at)
+            self.entity_changes
+                .get(entity)
+                .is_some_and(|at| at > read_at)
+                || (in_notified
+                    && self
+                        .entity_updates
+                        .get(entity)
+                        .is_some_and(|at| at > read_at))
         }) || reads.globals.iter().any(|(global, read_at)| {
-            self.global_changes.get(global).is_some_and(|at| at > read_at)
+            self.global_changes
+                .get(global)
+                .is_some_and(|at| at > read_at)
         }) || reads
             .states
             .iter()
@@ -256,12 +395,12 @@ mod tests {
         log.global_read(TypeId::of::<u8>());
         let reads = log.since(mark);
         assert_eq!(reads.entities.len(), 2);
-        assert!(!log.changed(&reads));
+        assert!(!log.changed(&reads, true));
 
         log.entity_changed(a);
-        assert!(!log.changed(&reads), "a was read before the stretch");
+        assert!(!log.changed(&reads, true), "a was read before the stretch");
         log.global_changed(TypeId::of::<u8>());
-        assert!(log.changed(&reads));
+        assert!(log.changed(&reads, true));
     }
 
     #[test]
@@ -275,12 +414,35 @@ mod tests {
         log.entity_read(view);
         let reads = log.since(mark);
         assert_eq!(reads.entities.len(), 1);
-        assert!(!log.changed(&reads));
+        assert!(!log.changed(&reads, true));
 
         let both = reads.union(&Reads::default());
-        assert!(!log.changed(&both));
+        assert!(!log.changed(&both, true));
         log.entity_changed(view);
-        assert!(log.changed(&both));
+        assert!(log.changed(&both, true));
+    }
+
+    #[test]
+    fn what_a_view_read_itself_leaves_out_the_views_in_it() {
+        let mut log = ReadLog::default();
+        let [outer, inner, replayed, after]: [EntityId; 4] = [1u64, 2, 3, 4].map(EntityId::from);
+        log.begin_frame();
+        let recording = log.begin();
+        log.entity_read(outer);
+        let nested = log.begin();
+        log.entity_read(inner);
+        let nested = log.end(nested);
+        assert_eq!(nested.own.entities.len(), 1);
+        log.replay_nested(&Reads {
+            entities: [(replayed, 0)].into(),
+            ..Reads::default()
+        });
+        log.entity_read(after);
+        let recorded = log.end(recording);
+        let ids =
+            |reads: &Reads| -> Vec<EntityId> { reads.entities.iter().map(|(id, _)| *id).collect() };
+        assert_eq!(ids(&recorded.all), [outer, inner, replayed, after]);
+        assert_eq!(ids(&recorded.own), [outer, after]);
     }
 
     #[test]
@@ -304,8 +466,8 @@ mod tests {
         log.state_read(state(&value));
         let reads = log.since(mark);
         assert_eq!(reads.states.len(), 1, "the latest of each state is kept");
-        assert!(!log.changed(&reads));
+        assert!(!log.changed(&reads, true));
         value.0.set(3);
-        assert!(log.changed(&reads));
+        assert!(log.changed(&reads, true));
     }
 }

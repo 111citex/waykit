@@ -97,6 +97,8 @@ pub struct TaffyLayoutEngine {
     kept: FxHashSet<NodeId>,
     /// Kept measured nodes asked for again, whose new elements haven't measured anything yet.
     adopted_measured: Vec<NodeId>,
+    /// Kept nodes asked for again this frame, in order.
+    adopted: Vec<NodeId>,
     /// Counts nodes made, restyled or given new children. Asking for kept nodes again as they
     /// were leaves it as it was.
     pub(crate) changes: usize,
@@ -150,6 +152,7 @@ impl TaffyLayoutEngine {
             last_frame: NodeRecords::default(),
             kept: FxHashSet::default(),
             adopted_measured: Vec::new(),
+            adopted: Vec::new(),
             changes: 0,
             used: FxHashSet::default(),
             alive: Vec::new(),
@@ -191,6 +194,8 @@ impl TaffyLayoutEngine {
         self.checked.clear();
         self.restyled.clear();
         self.kept.clear();
+        self.adopted.clear();
+        self.adopted_measured.clear();
         self.absolute_layout_bounds.clear();
         self.absolute_outer_origins.clear();
         self.computed_available_spaces.clear();
@@ -212,6 +217,10 @@ impl TaffyLayoutEngine {
             return false;
         }
         let root = root.0;
+        // Kept whole already, with the subtree of a node around it, and not asked for since.
+        if self.kept.contains(&root) {
+            return true;
+        }
         let Some(&key) = self.key_of.get(&root) else {
             return false;
         };
@@ -289,7 +298,10 @@ impl TaffyLayoutEngine {
                 return None;
             }
             self.kept.remove(&node);
+            self.adopted.push(node);
             if measured {
+                // Its new element measures nothing until it's asked again.
+                self.checked.remove(&node);
                 self.adopted_measured.push(node);
             }
             return Some(node);
@@ -864,11 +876,32 @@ impl TaffyLayoutEngine {
         nodes
     }
 
+    pub(crate) fn adopted_len(&self) -> usize {
+        self.adopted.len()
+    }
+
+    /// Keeps again the kept nodes asked for again since `since`, as if they hadn't been, for
+    /// other elements to ask for them.
+    pub(crate) fn give_back_adopted(&mut self, since: usize) {
+        for node in self.adopted.drain(since..) {
+            self.kept.insert(node);
+            if self.taffy.get_node_context(node).is_some() {
+                self.checked.insert(node);
+            }
+        }
+        self.adopted_measured
+            .retain(|node| !self.kept.contains(node));
+    }
+
     /// Asks the kept measured nodes asked for again everything they were asked when they were
     /// laid out, so their new elements measure what the old ones did. A node that answers
     /// otherwise counts as a change.
     pub(crate) fn settle_adopted(&mut self, window: &mut Window, cx: &mut App) {
         for node in std::mem::take(&mut self.adopted_measured) {
+            // Never measured, as when its size comes from its style: nothing to ask again.
+            if !self.last_asked.contains_key(&node) {
+                continue;
+            }
             if !self.answers_match(node, window, cx) {
                 self.changes += 1;
             }

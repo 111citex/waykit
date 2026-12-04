@@ -48,7 +48,7 @@ mod bench_context;
 mod context;
 mod entity_map;
 mod reads;
-pub(crate) use reads::{Fingerprint, Reads, TrackedState, fingerprint_of};
+pub(crate) use reads::{Fingerprint, Reads, Recorded, TrackedState, fingerprint_of};
 #[cfg(any(test, feature = "test-support"))]
 mod headless_app_context;
 #[cfg(any(test, feature = "test-support"))]

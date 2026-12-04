@@ -58,6 +58,8 @@ default, and fit in with the rest of the desktop. It is built on
 | | Menus, glass or solid | Working |
 | | Sliders, with tick marks they can stop on | Working |
 | | Steppers | Working |
+| | Alerts | Working |
+| | Toasts, in Apple's style (Apple has none of its own) | Working |
 | | Tables, date pickers | Planned |
 | Theming | Meteorite Gray, Black, and White, switchable while running | Working |
 | | Following GTK and Qt colors, including when they change | Working |

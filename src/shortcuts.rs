@@ -12,7 +12,11 @@ use gpui::{
     App, AppContext as _, Context, FocusHandle, Global, InvalidKeystrokeError, Keystroke,
     Subscription, Window,
 };
-use std::{cell::Cell, rc::Rc};
+use std::{
+    cell::Cell,
+    rc::Rc,
+    time::{Duration, Instant},
+};
 
 /// One key combination, such as Ctrl + Shift + I. Make one with [`keys!`](crate::keys) or
 /// [`Keys::parse`].
@@ -78,6 +82,8 @@ pub enum Scope {
     /// what people see when the desktop asks them about it. Needs [`set_app_id`] first, and the
     /// app installed with a `.desktop` file of that name.
     ///
+    /// Inside the app, its keys always work, like a [`Scope::Local`] one.
+    ///
     /// **On Hyprland, people must assign the key themselves**: Hyprland lists the shortcut
     /// (`hyprctl globalshortcuts` shows it as `app-id:id`) but ignores the keys the app
     /// suggests, so it does nothing until a bind in Hyprland's config points at it. KDE and
@@ -91,6 +97,9 @@ pub enum Scope {
 }
 
 type Handler = Rc<dyn Fn(&mut Window, &mut App)>;
+
+/// How close together the desktop and the app may both see one press of a global shortcut.
+const SAME_PRESS: Duration = Duration::from_millis(150);
 
 /// The app's name for the desktop.
 struct AppId(String);
@@ -148,7 +157,31 @@ impl<V: 'static> AddShortcut<V> for Context<'_, V> {
         match scope {
             Scope::Focused(focus) => add(keys, Some(focus), handler, self),
             Scope::Local => add(keys, None, handler, self),
-            Scope::Global { id, description } => global(id, description, keys, handler, self),
+            Scope::Global { id, description } => {
+                // Inside the app it works like a local one, even before the desktop has keys for
+                // it. A press both see runs it once.
+                let last_run: Rc<Cell<Option<Instant>>> = Rc::default();
+                let once = |handler: Handler| -> Handler {
+                    let last_run = last_run.clone();
+                    Rc::new(move |window, cx| {
+                        let now = Instant::now();
+                        if last_run
+                            .get()
+                            .is_some_and(|last| now.duration_since(last) < SAME_PRESS)
+                        {
+                            return;
+                        }
+                        last_run.set(Some(now));
+                        handler(window, cx);
+                    })
+                };
+                let local = add(keys.clone(), None, once(handler.clone()), self);
+                let desktop = global(id, description, keys, once(handler), self);
+                Subscription::new(move || {
+                    drop(local);
+                    drop(desktop);
+                })
+            }
         }
     }
 }
@@ -366,6 +399,28 @@ mod tests {
         page.update(cx, |page, _| page.shortcuts.clear());
         cx.simulate_keystrokes("ctrl-k");
         assert_eq!(counts(cx), (2, 2));
+    }
+
+    #[gpui::test]
+    fn global_shortcuts_work_inside_the_app_before_the_desktop_has_them(cx: &mut TestAppContext) {
+        let (page, cx) = cx.add_window_view(|_, cx| {
+            let global = cx.add_shortcut(
+                Scope::Global {
+                    id: "test",
+                    description: "A test",
+                },
+                [crate::keys!(Ctrl + G)],
+                |this: &mut Page, _, _| this.local += 1,
+            );
+            Page {
+                focus: cx.focus_handle(),
+                local: 0,
+                focused: 0,
+                shortcuts: vec![global],
+            }
+        });
+        cx.simulate_keystrokes("ctrl-g");
+        assert_eq!(page.read_with(cx, |page, _| page.local), 1);
     }
 
     #[test]

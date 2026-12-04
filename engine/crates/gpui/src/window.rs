@@ -9009,6 +9009,8 @@ pub fn outline(
 mod pointer_tests;
 #[cfg(test)]
 mod zoom_tests;
+#[cfg(test)]
+mod retention_tests;
 
 #[cfg(test)]
 mod tests {

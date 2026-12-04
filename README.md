@@ -60,6 +60,7 @@ default, and fit in with the rest of the desktop. It is built on
 | | Steppers | Working |
 | | Alerts | Working |
 | | Toasts, in Apple's style (Apple has none of its own) | Working |
+| Keyboard | Shortcuts for a focused component, the whole app, or from other apps (`global-shortcuts` feature, on by default) | Working |
 | | Tables, date pickers | Planned |
 | Theming | Meteorite Gray, Black, and White, switchable while running | Working |
 | | Following GTK and Qt colors, including when they change | Working |
@@ -98,9 +99,8 @@ long as they do in gpui-ce.
 ## Roadmap
 
 1. Component library
-2. Keyboard shortcuts, including ones that work from other applications
-3. A performance inspector
-4. A single example application demonstrating every feature
+2. A performance inspector
+3. A single example application demonstrating every feature
 
 Two applications are planned on top of waykit: **Wayplorer**, a file explorer and file picker,
 and **Wayemail**, a Gmail client.

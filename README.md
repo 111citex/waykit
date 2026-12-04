@@ -41,6 +41,7 @@ default, and fit in with the rest of the desktop. It is built on
 |---|---|---|
 | Rendering | Layout retained between frames | Working |
 | | Dedicated render thread | Working |
+| | Children clipped to rounded corners, including blur (`.clip_to_corners()`) | Working |
 | Scrolling | Smooth scrolling that continues while the application is busy | Working |
 | | Page Up and Page Down | Working |
 | | Scroll bar synchronized with its content | Working |
@@ -90,10 +91,9 @@ long as they do in gpui-ce.
 
 ## Roadmap
 
-1. Clipping children to rounded corners
-2. Video controls, on top of [alhazen](https://github.com/alhazen-rs/alhazen-core)
-3. Component library
-4. A single example application demonstrating every feature
+1. Video controls, on top of [alhazen](https://github.com/alhazen-rs/alhazen-core)
+2. Component library
+3. A single example application demonstrating every feature
 
 Two applications are planned on top of waykit: **Wayplorer**, a file explorer and file picker,
 and **Wayemail**, a Gmail client.

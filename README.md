@@ -42,6 +42,7 @@ default, and fit in with the rest of the desktop. It is built on
 | Rendering | Layout retained between frames | Working |
 | | Dedicated render thread | Working |
 | | Children clipped to rounded corners, including blur (`.clip_to_corners()`) | Working |
+| | Zooming a whole application, and logical or physical pixels | Working |
 | Scrolling | Smooth scrolling that continues while the application is busy | Working |
 | | Page Up and Page Down | Working |
 | | Scroll bar synchronized with its content | Working |
@@ -55,6 +56,8 @@ default, and fit in with the rest of the desktop. It is built on
 | Components | Buttons | In progress |
 | | Drag label | Working |
 | | Menus, glass or solid | Working |
+| | Sliders, with tick marks they can stop on | Working |
+| | Steppers | Working |
 | | Tables, date pickers | Planned |
 | Theming | Meteorite Gray, Black, and White, switchable while running | Working |
 | | Following GTK and Qt colors, including when they change | Working |
@@ -93,8 +96,9 @@ long as they do in gpui-ce.
 ## Roadmap
 
 1. Component library
-2. Zooming a whole application
-3. A single example application demonstrating every feature
+2. Keyboard shortcuts, including ones that work from other applications
+3. A performance inspector
+4. A single example application demonstrating every feature
 
 Two applications are planned on top of waykit: **Wayplorer**, a file explorer and file picker,
 and **Wayemail**, a Gmail client.

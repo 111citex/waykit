@@ -54,11 +54,12 @@ default, and fit in with the rest of the desktop. It is built on
 | | Drag labels that look the same inside and outside the window, apart from blur | Working |
 | Components | Buttons | In progress |
 | | Drag label | Working |
-| | Menus, tables, date pickers | Planned |
+| | Menus, glass or solid | Working |
+| | Tables, date pickers | Planned |
 | Theming | Meteorite Gray, Black, and White, switchable while running | Working |
 | | Following GTK and Qt colors, including when they change | Working |
 | Media | Video and sound playback (`video` feature, on by default) | Working |
-| | Video controls, seeking with preview images, fullscreen | Planned |
+| | Video controls in two looks, with preview images while seeking, and fullscreen | Working |
 
 ## Example
 
@@ -91,8 +92,8 @@ long as they do in gpui-ce.
 
 ## Roadmap
 
-1. Video controls, on top of [alhazen](https://github.com/alhazen-rs/alhazen-core)
-2. Component library
+1. Component library
+2. Zooming a whole application
 3. A single example application demonstrating every feature
 
 Two applications are planned on top of waykit: **Wayplorer**, a file explorer and file picker,

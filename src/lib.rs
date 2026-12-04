@@ -5,8 +5,20 @@
 pub use gpui::*;
 
 /// Starts an application.
-pub use gpui_platform::application;
-
-pub mod components {
-    //! waykit's components. There are none yet.
+///
+/// With the `onest-font` feature, which is on by default, its font is Onest, which comes with
+/// waykit. Without the feature Onest isn't included, and the font is the system's.
+pub fn application() -> Application {
+    let application = gpui_platform::application();
+    #[cfg(feature = "onest-font")]
+    let application = {
+        let onest: &[u8] = include_bytes!("../assets/fonts/onest/Onest.ttf");
+        application.with_default_font("Onest", vec![onest.into()])
+    };
+    application
 }
+
+pub mod components;
+pub mod theme;
+
+pub use theme::{ActiveTheme, Theme, theme_window};

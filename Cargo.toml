@@ -10,6 +10,11 @@ publish = false
 [workspace]
 exclude = ["engine"]
 
+[features]
+default = ["onest-font"]
+# Includes the Onest font, and uses it for text that isn't given another.
+onest-font = []
+
 [dependencies]
 gpui = { path = "engine/crates/gpui", package = "gpui-ce" }
 gpui_platform = { path = "engine/crates/gpui_platform", package = "gpui_ce_platform", features = ["wayland"] }

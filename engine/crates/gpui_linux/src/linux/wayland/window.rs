@@ -2234,6 +2234,10 @@ impl PlatformWindow for WaylandWindow {
         self.borrow().renderer.supports_scroll_layers()
     }
 
+    fn frames_shown(&self) -> Option<u64> {
+        Some(self.borrow().renderer.frames_shown())
+    }
+
     fn scroll_layer_waker(&self) -> Option<Arc<dyn Fn() + Send + Sync>> {
         self.borrow().renderer.scroll_layer_waker()
     }

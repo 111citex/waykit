@@ -140,6 +140,7 @@ pub struct ThreadedRenderer {
     device_lost: Arc<AtomicBool>,
     max_texture_size: u32,
     gpu_specs: GpuSpecs,
+    frames_shown: Arc<std::sync::atomic::AtomicU64>,
 }
 
 impl ThreadedRenderer {
@@ -186,6 +187,7 @@ impl ThreadedRenderer {
         let device_lost = renderer.faults.device_lost.clone();
         let max_texture_size = renderer.max_texture_size();
         let gpu_specs = renderer.gpu_specs();
+        let frames_shown = renderer.frames_shown.clone();
         let renderer = Arc::new(Mutex::new(renderer));
         let thread = if threaded {
             let (renderer, shared, mailbox) = (renderer.clone(), shared.clone(), mailbox.clone());
@@ -213,7 +215,13 @@ impl ThreadedRenderer {
             device_lost,
             max_texture_size,
             gpu_specs,
+            frames_shown,
         })
+    }
+
+    /// How many frames reached the screen, from whichever thread drew them.
+    pub fn frames_shown(&self) -> u64 {
+        self.frames_shown.load(Ordering::Relaxed)
     }
 
     /// Whether scroll layers are placed and moved.

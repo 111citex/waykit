@@ -177,10 +177,20 @@ impl WgpuRenderer {
     fn present(&self, frame: wgpu::SurfaceTexture) -> Result<(), wgpu::SurfaceTexture> {
         #[cfg(not(target_family = "wasm"))]
         if let Some(threaded) = &self.threaded {
-            return threaded.present(frame);
+            let presented = threaded.present(frame);
+            if presented.is_ok() {
+                self.note_frame_shown();
+            }
+            return presented;
         }
         frame.present();
+        self.note_frame_shown();
         Ok(())
+    }
+
+    fn note_frame_shown(&self) {
+        self.frames_shown
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     }
 
     fn reconfigure_surface(&mut self) {

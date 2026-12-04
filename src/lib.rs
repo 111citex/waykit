@@ -15,12 +15,57 @@ pub fn application() -> Application {
         let onest: &[u8] = include_bytes!("../assets/fonts/onest/Onest.ttf");
         application.with_default_font("Onest", vec![onest.into()])
     };
-    application
+    Application {
+        inner: application,
+        inspector: None,
+    }
+}
+
+/// An application that hasn't started yet. Start it with [`Application::run`].
+///
+/// Settings only the app itself may choose, such as the performance inspector, are made here,
+/// where components can't reach.
+pub struct Application {
+    inner: gpui::Application,
+    inspector: Option<Vec<shortcuts::Keys>>,
+}
+
+impl Application {
+    /// Lets people open the [performance inspector](inspector) with `keys`, or with Ctrl + Shift
+    /// + I or F12 if `None`. It costs nothing until it's opened.
+    pub fn performance_inspector(mut self, keys: Option<Vec<shortcuts::Keys>>) -> Self {
+        self.inspector = Some(keys.unwrap_or_else(inspector::default_keys));
+        self
+    }
+
+    /// Sets where images, fonts and icons the app loads by path come from.
+    pub fn with_assets(mut self, assets: impl Into<gpui::AssetRegistry>) -> Self {
+        self.inner = self.inner.with_assets(assets);
+        self
+    }
+
+    /// Sets whether the app quits when its last window closes.
+    pub fn with_quit_mode(mut self, mode: gpui::QuitMode) -> Self {
+        self.inner = self.inner.with_quit_mode(mode);
+        self
+    }
+
+    /// Starts the app, and calls `on_start` once it's ready.
+    pub fn run(self, on_start: impl 'static + FnOnce(&mut App)) -> gpui::ApplicationHandle {
+        let inspector = self.inspector;
+        self.inner.run(move |cx| {
+            if let Some(keys) = inspector {
+                inspector::install(keys, cx);
+            }
+            on_start(cx);
+        })
+    }
 }
 
 pub mod components;
-mod system;
+pub mod inspector;
 pub mod shortcuts;
+mod system;
 pub mod theme;
 #[cfg(feature = "video")]
 pub mod video;

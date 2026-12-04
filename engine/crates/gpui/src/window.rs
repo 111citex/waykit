@@ -77,6 +77,8 @@ use crate::profiler;
 
 pub(crate) mod a11y;
 mod prompts;
+mod stats;
+pub use stats::{FrameRecord, ViewRecord, WindowStats};
 
 use a11y::A11y;
 pub use a11y::A11ySubtreeBuilder;
@@ -1478,6 +1480,7 @@ pub struct Window {
     inspector: Option<Entity<Inspector>>,
     #[cfg(feature = "profiler")]
     debug_frame_overlay: crate::debug_overlay::DebugFrameOverlay,
+    pub(crate) stats: WindowStats,
     pub(crate) a11y: A11y,
 }
 
@@ -2276,6 +2279,7 @@ impl Window {
             inspector: None,
             #[cfg(feature = "profiler")]
             debug_frame_overlay: crate::debug_overlay::DebugFrameOverlay::new(),
+            stats: WindowStats::default(),
             a11y: A11y::new(
                 a11y_active_flag,
                 accessibility_force_disabled,
@@ -3592,6 +3596,7 @@ impl Window {
         // Set up the per-App arena for element allocation during this draw.
         // This ensures that multiple test Apps have isolated arenas.
         let arena_scope = ElementArenaScope::enter(&cx.element_arena);
+        let draw_started = cx.recording_stats.then(std::time::Instant::now);
 
         self.invalidate_entities();
         self.frames_drawn += 1;
@@ -3753,6 +3758,10 @@ impl Window {
             self.debug_frame_overlay.record_frame(draw_duration);
         }
 
+        if let Some(started) = draw_started {
+            self.stats.frame_drawn(started.elapsed());
+        }
+
         // Exit the scope to obtain the arena-clear token this draw owes; the
         // scope's teardown itself happens in `ElementArenaScope::drop`.
         arena_scope.exit(&cx.element_arena)
@@ -3808,6 +3817,23 @@ impl Window {
         if self.needs_present.get() {
             self.present();
         }
+    }
+
+    /// How this window draws, once [`App::set_recording_stats`] turned recording on.
+    pub fn stats(&self) -> &WindowStats {
+        &self.stats
+    }
+
+    /// How many frames of this window reached the screen since it opened, if the platform
+    /// knows. Scrolling and video can show new frames without rebuilding any, so this can be
+    /// more than the frames in [`Self::stats`].
+    pub fn frames_shown(&self) -> Option<u64> {
+        self.platform_window.frames_shown()
+    }
+
+    /// How this window draws, to clear parts of it.
+    pub fn stats_mut(&mut self) -> &mut WindowStats {
+        &mut self.stats
     }
 
     /// Returns a snapshot of the current input-latency histograms.

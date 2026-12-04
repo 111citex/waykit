@@ -952,6 +952,10 @@ pub trait PlatformWindow: HasWindowHandle + HasDisplayHandle {
     fn supports_scroll_layers(&self) -> bool {
         false
     }
+    /// How many frames reached the screen since the window opened, if the platform knows.
+    fn frames_shown(&self) -> Option<u64> {
+        None
+    }
     /// Wakes whatever moves scroll layers by itself.
     fn scroll_layer_waker(&self) -> Option<Arc<dyn Fn() + Send + Sync>> {
         None

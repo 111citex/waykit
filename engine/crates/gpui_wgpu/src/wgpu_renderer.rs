@@ -83,6 +83,8 @@ pub struct WgpuRenderer {
     /// Set when frames come from another thread, which then also captures their atlas.
     #[cfg(not(target_family = "wasm"))]
     threaded: Option<threaded::ThreadedFrame>,
+    /// How many frames reached the screen.
+    pub(crate) frames_shown: Arc<std::sync::atomic::AtomicU64>,
     globals: GlobalBufferLayout,
     rendering_params: RenderingParameters,
     subpixel_order: SubpixelOrder,
@@ -145,6 +147,7 @@ impl WgpuRenderer {
             frame_atlas: AtlasFrame::default(),
             #[cfg(not(target_family = "wasm"))]
             threaded: None,
+            frames_shown: Arc::default(),
             globals,
             rendering_params,
             subpixel_order: SubpixelOrder::RedGreenBlue,

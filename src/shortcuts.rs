@@ -186,6 +186,15 @@ impl<V: 'static> AddShortcut<V> for Context<'_, V> {
     }
 }
 
+/// Adds a local shortcut that belongs to the app rather than to a component.
+pub(crate) fn add_app_shortcut(
+    keys: Vec<Keys>,
+    handler: Rc<dyn Fn(&mut Window, &mut App)>,
+    cx: &mut App,
+) -> Subscription {
+    add(keys, None, handler, cx)
+}
+
 /// Adds a focused or local shortcut.
 fn add(
     keys: Vec<Keys>,

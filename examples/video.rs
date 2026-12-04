@@ -11,6 +11,10 @@ use waykit::{
     video::{ControlsLook, QualityChosen, VideoControls, VideoPlayer},
 };
 
+/// Counts the memory the app takes, for the performance inspector (Ctrl + Shift + I or F12).
+#[global_allocator]
+static ALLOCATOR: waykit::inspector::CountingAllocator = waykit::inspector::CountingAllocator;
+
 struct Page {
     controls: Entity<VideoControls>,
 }
@@ -88,66 +92,68 @@ impl Render for Page {
 
 fn main() {
     let source = std::env::args().nth(1).expect("say which video to play");
-    application().run(move |cx: &mut App| {
-        let player = cx.new(|cx| {
-            let mut player = VideoPlayer::new(source, cx);
-            player.play(cx);
-            player
-        });
-        let watched = player.downgrade();
-        cx.spawn(async move |cx| {
-            let mut last = (Instant::now(), 0, 0);
-            loop {
-                cx.background_executor().timer(Duration::from_secs(2)).await;
-                let Ok((shown, stats, position, state)) = watched.update(cx, |player, _| {
-                    (
-                        player.frames_shown(),
-                        player.stats(),
-                        player.position(),
-                        format!("{:?}", player.state()),
-                    )
-                }) else {
-                    break;
-                };
-                let (decoder, late) = stats.unwrap_or(("none", 0));
-                let seconds = last.0.elapsed().as_secs_f64();
-                println!(
-                    "{state} at {:.1} s: {:.1} frames a second, {} late, decoded by {decoder}",
-                    position.as_secs_f64(),
-                    (shown - last.1) as f64 / seconds,
-                    late - last.2,
-                );
-                last = (Instant::now(), shown, late);
-            }
-        })
-        .detach();
-        let bounds = Bounds::centered(None, size(px(1280.), px(920.)), cx);
-        cx.open_window(
-            WindowOptions {
-                window_bounds: Some(WindowBounds::Windowed(bounds)),
-                ..Default::default()
-            },
-            |_, cx| {
-                cx.new(|cx| {
-                    let controls = cx.new(|cx| {
-                        let mut controls = VideoControls::new(player, cx);
-                        controls.set_title(Some("A test video"), cx);
-                        controls.set_description(
-                            Some("Plays from your computer. Hover the bar to see pictures."),
-                            cx,
-                        );
-                        // Only shows the menu: this example plays one file whatever is picked.
-                        controls.set_qualities(["2160p", "1440p", "1080p", "720p"], None, cx);
-                        controls
-                    });
-                    cx.subscribe(&controls, |_, _, chosen: &QualityChosen, _| {
-                        println!("Quality picked: {:?}", chosen.0);
+    application()
+        .performance_inspector(None)
+        .run(move |cx: &mut App| {
+            let player = cx.new(|cx| {
+                let mut player = VideoPlayer::new(source, cx);
+                player.play(cx);
+                player
+            });
+            let watched = player.downgrade();
+            cx.spawn(async move |cx| {
+                let mut last = (Instant::now(), 0, 0);
+                loop {
+                    cx.background_executor().timer(Duration::from_secs(2)).await;
+                    let Ok((shown, stats, position, state)) = watched.update(cx, |player, _| {
+                        (
+                            player.frames_shown(),
+                            player.stats(),
+                            player.position(),
+                            format!("{:?}", player.state()),
+                        )
+                    }) else {
+                        break;
+                    };
+                    let (decoder, late) = stats.unwrap_or(("none", 0));
+                    let seconds = last.0.elapsed().as_secs_f64();
+                    println!(
+                        "{state} at {:.1} s: {:.1} frames a second, {} late, decoded by {decoder}",
+                        position.as_secs_f64(),
+                        (shown - last.1) as f64 / seconds,
+                        late - last.2,
+                    );
+                    last = (Instant::now(), shown, late);
+                }
+            })
+            .detach();
+            let bounds = Bounds::centered(None, size(px(1280.), px(920.)), cx);
+            cx.open_window(
+                WindowOptions {
+                    window_bounds: Some(WindowBounds::Windowed(bounds)),
+                    ..Default::default()
+                },
+                |_, cx| {
+                    cx.new(|cx| {
+                        let controls = cx.new(|cx| {
+                            let mut controls = VideoControls::new(player, cx);
+                            controls.set_title(Some("A test video"), cx);
+                            controls.set_description(
+                                Some("Plays from your computer. Hover the bar to see pictures."),
+                                cx,
+                            );
+                            // Only shows the menu: this example plays one file whatever is picked.
+                            controls.set_qualities(["2160p", "1440p", "1080p", "720p"], None, cx);
+                            controls
+                        });
+                        cx.subscribe(&controls, |_, _, chosen: &QualityChosen, _| {
+                            println!("Quality picked: {:?}", chosen.0);
+                        })
+                        .detach();
+                        Page { controls }
                     })
-                    .detach();
-                    Page { controls }
-                })
-            },
-        )
-        .expect("a window could not be opened");
-    });
+                },
+            )
+            .expect("a window could not be opened");
+        });
 }

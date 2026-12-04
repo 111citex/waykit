@@ -204,7 +204,8 @@ mod any_view {
             .a11y
             .view_type_names
             .insert(view.entity_id(), std::any::type_name::<V>());
-        view.update(cx, |view, cx| {
+        let started = cx.recording_stats.then(std::time::Instant::now);
+        let element = view.update(cx, |view, cx| {
             #[cfg(all(
                 feature = "hot-patching",
                 debug_assertions,
@@ -218,7 +219,13 @@ mod any_view {
             )))]
             let element = view.render(window, cx);
             element.into_any_element()
-        })
+        });
+        if let Some(started) = started {
+            window
+                .stats
+                .view_rebuilt(std::any::type_name::<V>(), started.elapsed());
+        }
+        element
     }
 }
 
@@ -293,7 +300,8 @@ impl<T: Render> View for Entity<T> {
 
     #[inline]
     fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
-        self.update(cx, |this, cx| {
+        let started = cx.recording_stats.then(std::time::Instant::now);
+        let element = self.update(cx, |this, cx| {
             #[cfg(all(
                 feature = "hot-patching",
                 debug_assertions,
@@ -307,7 +315,13 @@ impl<T: Render> View for Entity<T> {
             )))]
             let element = Render::render(this, window, cx);
             element.into_any_element()
-        })
+        });
+        if let Some(started) = started {
+            window
+                .stats
+                .view_rebuilt(std::any::type_name::<T>(), started.elapsed());
+        }
+        element
     }
 }
 

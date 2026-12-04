@@ -933,6 +933,7 @@ pub struct App {
     pub(crate) mode: GpuiMode,
     pub(crate) cursor_hide_mode: CursorHideMode,
     pub(crate) zoom: f32,
+    pub(crate) recording_stats: bool,
     pub(crate) pixel_mode: crate::PixelMode,
     pub(crate) reduce_motion: bool,
     /// Origin of the shared clock that phase-locks synced repeating animations.
@@ -1042,6 +1043,7 @@ impl App {
                 quitting: false,
                 cursor_hide_mode: CursorHideMode::default(),
                 zoom: 1.,
+                recording_stats: false,
                 pixel_mode: crate::PixelMode::default(),
                 reduce_motion: false,
                 synced_animation_epoch,
@@ -1270,6 +1272,17 @@ impl App {
                     .ok();
             }
         });
+    }
+
+    /// Whether windows record how they draw, for [`Window::stats`]. Off unless turned on, since
+    /// it costs a little time each frame.
+    pub fn set_recording_stats(&mut self, recording: bool) {
+        self.recording_stats = recording;
+    }
+
+    /// Whether windows record how they draw.
+    pub fn recording_stats(&self) -> bool {
+        self.recording_stats
     }
 
     /// How much every window is zoomed. 1 is not at all.

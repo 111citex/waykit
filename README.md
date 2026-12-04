@@ -50,7 +50,9 @@ default, and fit in with the rest of the desktop. It is built on
 | | [Onest](https://fonts.google.com/specimen/Onest) as the default font (`onest-font` feature, on by default) | Working |
 | Data transfer | Clipboard: text, images, and files | Working |
 | | Drag and drop: files in and out | Working |
+| | Drag labels that look the same inside and outside the window, apart from blur | Working |
 | Components | Buttons | In progress |
+| | Drag label | Working |
 | | Menus, tables, date pickers | Planned |
 | Theming | Meteorite Gray, Black, and White, switchable while running | Working |
 | | Following GTK and Qt colors | Planned |
@@ -87,7 +89,7 @@ long as they do in gpui-ce.
 
 ## Roadmap
 
-1. Drag labels and GTK/Qt color scheme integration
+1. GTK/Qt color scheme integration
 2. Video playback, using [alhazen](https://github.com/alhazen-rs/alhazen-core)
 3. Component library
 4. A single example application demonstrating every feature

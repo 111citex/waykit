@@ -3,9 +3,9 @@
 //! Steppers: hold a button to keep counting.
 
 use waykit::{
-    ActiveTheme as _, App, Bounds, Context, IntoElement, Render, SharedString, Window,
+    ActiveTheme as _, App, Bounds, Context, IntoElement, PixelMode, Render, SharedString, Window,
     WindowBounds, WindowOptions, application,
-    components::{Slider, SliderSize, Stepper, StepperLook},
+    components::{Button, ButtonStyle, Slider, SliderSize, Stepper, StepperLook},
     div,
     prelude::*,
     px, size, theme_window,
@@ -86,6 +86,41 @@ impl Render for Sliders {
             .bg(theme.window)
             .text_color(theme.label)
             .text_size(px(13.))
+            .child({
+                let zoom = cx.zoom();
+                let physical = window.pixel_mode() == PixelMode::Physical;
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .child(
+                        Button::new("smaller", "Zoom out")
+                            .on_click(|_, _, cx| cx.set_zoom(cx.zoom() - 0.1)),
+                    )
+                    .child(
+                        Button::new("actual", format!("{:.0}%", zoom * 100.))
+                            .on_click(|_, _, cx| cx.set_zoom(1.)),
+                    )
+                    .child(
+                        Button::new("bigger", "Zoom in")
+                            .on_click(|_, _, cx| cx.set_zoom(cx.zoom() + 0.1)),
+                    )
+                    .child(
+                        Button::new("pixels", "Physical pixels")
+                            .style(if physical {
+                                ButtonStyle::Prominent
+                            } else {
+                                ButtonStyle::Standard
+                            })
+                            .on_click(move |_, _, cx| {
+                                cx.set_pixel_mode(if physical {
+                                    PixelMode::Logical
+                                } else {
+                                    PixelMode::Physical
+                                })
+                            }),
+                    )
+            })
             .child(self.row(0, "Free", percent, Slider::new("free", v[0]), cx))
             .child(self.row(
                 1,

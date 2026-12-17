@@ -44,9 +44,9 @@ default, and fit in with the rest of the desktop. It is built on
 | | Dedicated render thread | Working |
 | | Children clipped to rounded corners, including blur (`.clip_to_corners()`) | Working |
 | | Zooming a whole application, and logical or physical pixels | Working |
-| Scrolling | Smooth scrolling that continues while the application is busy | Working |
+| Scrolling | Smooth scrolling that continues while the application is busy, up and down or sideways | Working |
 | | Page Up and Page Down | Working |
-| | Scroll bar synchronized with its content | Working |
+| | Scroll bars, vertical or sideways, synchronized with their content | Working |
 | | Lists with rows of varying height | Working |
 | | List rows reused while scrolling | Working |
 | Text | Selection across elements, including mixed-direction text | Working |
@@ -54,9 +54,10 @@ default, and fit in with the rest of the desktop. It is built on
 | Data transfer | Clipboard: text, images, and files | Working |
 | | Drag and drop: files in and out | Working |
 | | Drag labels that look the same inside and outside the window, apart from blur | Working |
-| Components | Buttons | In progress |
+| Components | Buttons, with icons, in four styles and five sizes, reached with Tab | Working |
+| | Text areas and one-line fields, growing with their text, sending with Enter or Ctrl + Enter | Working |
 | | Drag label | Working |
-| | Menus, glass or solid | Working |
+| | Menus, glass or solid, lined up with either edge of their button | Working |
 | | Sliders, with tick marks they can stop on | Working |
 | | Steppers | Working |
 | | Alerts | Working |

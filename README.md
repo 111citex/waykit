@@ -56,6 +56,7 @@ default, and fit in with the rest of the desktop. It is built on
 | | Drag labels that look the same inside and outside the window, apart from blur | Working |
 | Components | Buttons, with icons, in four styles and five sizes, reached with Tab | Working |
 | | Text areas and one-line fields, growing with their text, sending with Enter or Ctrl + Enter | Working |
+| | Switches, checkboxes, radio buttons and segmented controls | Working |
 | | Drag label | Working |
 | | Menus, glass or solid, lined up with either edge of their button | Working |
 | | Sliders, with tick marks they can stop on | Working |

@@ -9,6 +9,7 @@ mod stepper;
 mod surface;
 mod text_area;
 mod toast;
+mod toggle;
 
 pub use alert::{Alert, AlertButton, AlertRole};
 pub use button::{Button, ButtonSize, ButtonStyle};
@@ -19,3 +20,4 @@ pub use stepper::{Stepper, StepperLook};
 pub use surface::Surface;
 pub use text_area::{Submit, TextArea, TextAreaEvent};
 pub use toast::{ShowToast, Toast, ToastKind, ToastLayer, ToastPlacement, toasts};
+pub use toggle::{Checkbox, RadioButton, SegmentedControl, Toggle, radio_group};

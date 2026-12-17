@@ -67,6 +67,9 @@ default, and fit in with the rest of the desktop. It is built on
 | | Tables, date pickers | Planned |
 | Tools | A performance inspector the app can turn on (frames, slowest views, memory, CPU, threads) | Working |
 | Keyboard | Shortcuts for a focused component, the whole app, or from other apps (`global-shortcuts` feature, on by default) | Working |
+| | Tab and Shift + Tab move between controls; menus work with the arrow keys, Enter and Escape | Working |
+| Screen readers | Buttons, switches, checkboxes, radio buttons, segmented controls, progress and menus say what they are, what they're called and how they're set | Working |
+| | Sliders, steppers, text areas, alerts, toasts and video controls | In progress |
 | Theming | Meteorite Gray, Black, and White, switchable while running | Working |
 | | Following GTK and Qt colors, including when they change | Working |
 | Media | Video and sound playback (`video` feature, on by default) | Working |

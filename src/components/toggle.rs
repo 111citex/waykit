@@ -39,6 +39,7 @@ pub struct Toggle {
     on: bool,
     size: ButtonSize,
     disabled: bool,
+    label: Option<SharedString>,
     on_change: Option<OnChange<bool>>,
 }
 
@@ -50,6 +51,7 @@ impl Toggle {
             on,
             size: ButtonSize::default(),
             disabled: false,
+            label: None,
             on_change: None,
         }
     }
@@ -63,6 +65,13 @@ impl Toggle {
     /// Sets whether it can't be used now.
     pub fn disabled(mut self, disabled: bool) -> Self {
         self.disabled = disabled;
+        self
+    }
+
+    /// Sets what it switches, for screen readers, such as "Wi-Fi". Give one when the words
+    /// next to it aren't part of it.
+    pub fn label(mut self, label: impl Into<SharedString>) -> Self {
+        self.label = Some(label.into());
         self
     }
 
@@ -86,7 +95,9 @@ impl RenderOnce for Toggle {
         let mut knob_shadow = gpui::black();
         knob_shadow.alpha = 0.25;
         let on_change = self.on_change;
+        let label = self.label;
         BaseSwitch::new(self.id)
+            .when_some(label, |this, label| this.aria_label(label))
             .checked(self.on)
             .disabled(self.disabled)
             .on_change(move |on, window, cx| {
@@ -196,6 +207,14 @@ impl RenderOnce for Checkbox {
         let on_change = self.on_change;
         div()
             .id(self.id)
+            .role(if radio {
+                gpui::Role::RadioButton
+            } else {
+                gpui::Role::CheckBox
+            })
+            .aria_label(self.label.clone())
+            .aria_toggled(gpui::Toggled::from(checked))
+            .aria_disabled(self.disabled)
             .track_focus(&focus)
             .flex()
             .items_center()
@@ -246,6 +265,7 @@ pub fn radio_group(
     let on_pick = Rc::new(on_pick);
     div()
         .id(id.into())
+        .role(gpui::Role::RadioGroup)
         .flex()
         .flex_col()
         .gap(px(8.))
@@ -266,6 +286,7 @@ pub struct SegmentedControl {
     size: ButtonSize,
     segment_width: Option<f32>,
     disabled: bool,
+    label: Option<SharedString>,
     on_pick: Option<OnChange<usize>>,
 }
 
@@ -283,6 +304,7 @@ impl SegmentedControl {
             size: ButtonSize::default(),
             segment_width: None,
             disabled: false,
+            label: None,
             on_pick: None,
         }
     }
@@ -302,6 +324,12 @@ impl SegmentedControl {
     /// Sets whether it can't be used now.
     pub fn disabled(mut self, disabled: bool) -> Self {
         self.disabled = disabled;
+        self
+    }
+
+    /// Sets what it picks, for screen readers, such as "View".
+    pub fn label(mut self, label: impl Into<SharedString>) -> Self {
+        self.label = Some(label.into());
         self
     }
 
@@ -343,6 +371,9 @@ impl RenderOnce for SegmentedControl {
         let last = count - 1;
         div()
             .id(self.id)
+            .role(gpui::Role::RadioGroup)
+            .when_some(self.label, |this, label| this.aria_label(label))
+            .aria_disabled(disabled)
             .track_focus(&focus)
             .focus_visible_style(move |style| style.shadow(vec![ring.clone()]))
             .relative()
@@ -392,6 +423,12 @@ impl RenderOnce for SegmentedControl {
                 let on_pick = on_pick.clone();
                 div()
                     .id(index)
+                    .role(gpui::Role::RadioButton)
+                    .aria_label(choice.clone())
+                    .aria_toggled(gpui::Toggled::from(index == picked))
+                    .aria_position_in_set(index + 1)
+                    .aria_size_of_set(count)
+                    .aria_disabled(disabled)
                     .relative()
                     .flex()
                     .flex_none()
@@ -594,5 +631,94 @@ mod tests {
             page.read_with(cx, |page, _| (page.segment, page.checked)),
             (0, false)
         );
+    }
+}
+
+#[cfg(all(test, feature = "test-support"))]
+mod screen_readers {
+    use super::*;
+    use gpui::{Context, Render, TestAppContext};
+
+    struct Controls;
+
+    impl Render for Controls {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            div()
+                .child(super::super::Button::new("button", "Press").on_click(|_, _, _| {}))
+                .child(
+                    super::super::Button::icon_only("icon", CHECK, "Done").on_click(|_, _, _| {}),
+                )
+                .child(
+                    Toggle::new("switch", true)
+                        .label("Wi-Fi")
+                        .on_change(|_, _, _| {}),
+                )
+                .child(Checkbox::new("check", "Check", true).on_change(|_, _, _| {}))
+                .child(RadioButton::new("radio", "Radio", false).on_change(|_, _, _| {}))
+                .child(
+                    SegmentedControl::new("segments", ["A", "B"], 1)
+                        .label("View")
+                        .on_pick(|_, _, _| {}),
+                )
+                .child(super::super::ProgressBar::new("progress", 0.5))
+        }
+    }
+
+    /// Every control says what it is, what it's called and how it's set.
+    #[gpui::test]
+    fn controls_tell_screen_readers_what_they_are(cx: &mut TestAppContext) {
+        let (_, cx) = cx.add_window_view(|_, _| Controls);
+        cx.update(|window, cx| {
+            window.set_a11y_forced(true);
+            window.draw(cx).clear(cx);
+        });
+        cx.run_until_parked();
+        let tree = cx.update(|window, _| window.debug_a11y_tree_json().unwrap());
+        let tree: serde_json::Value = serde_json::from_str(&tree).unwrap();
+        let node = |id: &str| {
+            tree["nodes"]
+                .as_object()
+                .unwrap()
+                .values()
+                .find(|node| node["element_id"] == id)
+                .unwrap_or_else(|| panic!("no node for {id}"))["aria"]
+                .clone()
+        };
+        let says = |id: &str, role: &str, label: &str| {
+            let aria = node(id);
+            assert_eq!(aria["role"], role, "{id}");
+            assert_eq!(aria["label"], label, "{id}");
+            assert!(
+                aria["on_action"]
+                    .as_array()
+                    .is_some_and(|actions| actions.iter().any(|action| action == "Click")),
+                "{id} can be pressed"
+            );
+            aria
+        };
+        says(r#"Name("button")"#, "Button", "Press");
+        says(r#"Name("icon")"#, "Button", "Done");
+        assert_eq!(
+            says(r#"Name("switch")"#, "Switch", "Wi-Fi")["toggled"],
+            "True"
+        );
+        assert_eq!(
+            says(r#"Name("check")"#, "CheckBox", "Check")["toggled"],
+            "True"
+        );
+        assert_eq!(
+            says(r#"Name("radio")"#, "RadioButton", "Radio")["toggled"],
+            "False"
+        );
+        let picked = says("Integer(1)", "RadioButton", "B");
+        assert_eq!(picked["toggled"], "True");
+        assert_eq!(picked["position_in_set"], 2);
+        assert_eq!(picked["size_of_set"], 2);
+        let group = node(r#"Name("segments")"#);
+        assert_eq!(group["role"], "RadioGroup");
+        assert_eq!(group["label"], "View");
+        let progress = node(r#"Name("progress")"#);
+        assert_eq!(progress["role"], "ProgressIndicator");
+        assert_eq!(progress["numeric_value"], 50.0);
     }
 }

@@ -3,10 +3,14 @@
 use super::ButtonSize;
 use crate::theme::ActiveTheme as _;
 use gpui::{
-    Animation, AnimationExt as _, App, ElementId, IntoElement, RenderOnce, Transformation, Window,
-    div, ease_in_out, prelude::*, px, radians, relative, svg,
+    Animation, AnimationExt as _, App, ElementId, IntoElement, MotionDurationExt as _, RenderOnce,
+    Transformation, Window, div, ease_in_out, ease_out_quint, prelude::*, px, radians, relative,
+    svg,
 };
 use std::time::Duration;
+
+/// How long a bar takes to fill up to a new value.
+const GLIDE: Duration = Duration::from_millis(300);
 
 /// A bar that fills as something gets done, or shows a piece moving along it while there's no
 /// telling how far it has got.
@@ -50,7 +54,12 @@ impl RenderOnce for ProgressBar {
             .rounded_full()
             .bg(theme.accent);
         let fill = match self.done {
-            Some(done) => fill.left_0().w(relative(done)).into_any_element(),
+            // Glides to each new value, so progress that comes in steps still moves smoothly.
+            Some(done) => fill
+                .left_0()
+                .w(relative(done))
+                .transitions(|transitions| transitions.w(GLIDE.with_easing(ease_out_quint())))
+                .into_any_element(),
             None => fill
                 .w(relative(0.3))
                 .with_animation(
@@ -65,6 +74,13 @@ impl RenderOnce for ProgressBar {
         };
         div()
             .id(self.id)
+            .role(gpui::Role::ProgressIndicator)
+            .when_some(self.done, |this, done| {
+                // Screen readers say how far, in percent.
+                this.aria_min_numeric_value(0.)
+                    .aria_max_numeric_value(100.)
+                    .aria_numeric_value((done * 100.).round() as f64)
+            })
             .relative()
             .w_full()
             .h(px(6.))
@@ -105,13 +121,13 @@ impl RenderOnce for Spinner {
     fn render(self, _: &mut Window, cx: &mut App) -> impl IntoElement {
         let (height, ..) = self.size.metrics();
         let side = (height * 0.75).round();
-        svg()
+        let spinner = svg()
             .data(SPOKES)
             .flex_none()
             .size(px(side))
             .text_color(cx.theme().secondary_label)
             .with_animation(
-                self.id,
+                "turning",
                 Animation::new(Duration::from_millis(800)).repeat(),
                 // A step of one spoke at a time, as Apple's turns.
                 |spinner, delta| {
@@ -120,7 +136,14 @@ impl RenderOnce for Spinner {
                         step * std::f32::consts::TAU,
                     )))
                 },
-            )
+            );
+        // Screen readers hear that something is under way.
+        div()
+            .id(self.id)
+            .role(gpui::Role::ProgressIndicator)
+            .aria_label("In progress")
+            .flex_none()
+            .child(spinner)
     }
 }
 

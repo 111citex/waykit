@@ -98,16 +98,16 @@ impl Buttons {
         };
         div()
             .relative()
-            .child(
-                Button::icon_only(id, MORE).on_click(cx.listener(move |this, _, _, cx| {
+            .child(Button::icon_only(id, MORE, "More").on_click(cx.listener(
+                move |this, _, _, cx| {
                     this.open = if this.open == Some(open) {
                         None
                     } else {
                         Some(open)
                     };
                     cx.notify();
-                })),
-            )
+                },
+            )))
             .when(self.open == Some(open), |this| {
                 this.child(self.menu(open, cx))
             })
@@ -191,9 +191,9 @@ impl Render for Buttons {
                             .icon(BIN)
                             .on_click(press("Move to Trash")),
                     )
-                    .child(Button::icon_only("add", PLUS).on_click(press("Add")))
+                    .child(Button::icon_only("add", PLUS, "Add").on_click(press("Add")))
                     .child(
-                        Button::icon_only("add-plain", PLUS)
+                        Button::icon_only("add-plain", PLUS, "Add")
                             .style(ButtonStyle::Plain)
                             .on_click(press("Add, plain")),
                     ),

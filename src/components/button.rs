@@ -66,6 +66,8 @@ pub struct Button {
     label: SharedString,
     /// An SVG drawn before the label, in the label's color.
     icon: Option<&'static [u8]>,
+    /// What screen readers say for it, when not its label.
+    spoken: Option<SharedString>,
     style: ButtonStyle,
     size: ButtonSize,
     surface: Surface,
@@ -81,6 +83,7 @@ impl Button {
             id: id.into(),
             label: label.into(),
             icon: None,
+            spoken: None,
             style: ButtonStyle::default(),
             size: ButtonSize::default(),
             surface: Surface::default(),
@@ -90,10 +93,16 @@ impl Button {
         }
     }
 
-    /// A round button showing only `icon`, an SVG drawn in the label's color. Say what it does
-    /// in a tooltip, since it has no words.
-    pub fn icon_only(id: impl Into<ElementId>, icon: &'static [u8]) -> Self {
-        Self::new(id, "").icon(icon)
+    /// A round button showing only `icon`, an SVG drawn in the label's color. `label` says
+    /// what it does, for screen readers, since it shows no words.
+    pub fn icon_only(
+        id: impl Into<ElementId>,
+        icon: &'static [u8],
+        label: impl Into<SharedString>,
+    ) -> Self {
+        let mut button = Self::new(id, "").icon(icon);
+        button.spoken = Some(label.into());
+        button
     }
 
     /// Sets an icon to draw before the label: an SVG, drawn in the label's color.
@@ -192,8 +201,12 @@ impl RenderOnce for Button {
         let icon_only = self.label.is_empty() && self.icon.is_some();
         let mut ring = theme.accent;
         ring.alpha *= 0.5;
+        let spoken = self.spoken.clone().unwrap_or_else(|| self.label.clone());
         div()
             .id(self.id)
+            .role(gpui::Role::Button)
+            .aria_label(spoken)
+            .aria_disabled(self.disabled)
             .track_focus(&focus)
             .focus_visible_style(move |style| {
                 style.shadow(vec![

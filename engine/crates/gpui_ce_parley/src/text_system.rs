@@ -1212,7 +1212,9 @@ impl PlatformTextLayout for ParleyLayout {
 
         let cursor = self.cursor(caret);
         let geometry = cursor.geometry(&self.layout, 0.0);
-        let line_index = self.line_index_at_block(geometry.y0 as f32);
+        // From the middle of the caret's box: its top can sit a hair above its line's start,
+        // from rounding, which would pick the line above.
+        let line_index = self.line_index_at_block(((geometry.y0 + geometry.y1) * 0.5) as f32);
 
         Some(Bounds::from_corners(
             point(px(geometry.x0 as f32), line_height * line_index),
@@ -1380,7 +1382,8 @@ impl PlatformTextLayout for ParleyLayout {
                 };
 
                 let geometry = cursor.geometry(&self.layout, 0.0);
-                let line_index = self.line_index_at_block(geometry.y0 as f32);
+                let line_index =
+                    self.line_index_at_block(((geometry.y0 + geometry.y1) * 0.5) as f32);
                 let target_ix = line_index
                     .checked_add_signed(delta)
                     .filter(|&target_ix| self.layout.get(target_ix).is_some());
@@ -4338,6 +4341,45 @@ mod tests {
                 assert!(layout.paint_fragments.is_empty());
             }
         }
+    }
+
+    #[test]
+    fn the_caret_at_the_end_of_wrapped_text_is_on_the_last_line() {
+        // The caret's box can begin a hair above its line, from rounding, at fractional sizes.
+        let system = test_system();
+        let text = "A long message that wraps onto several lines and ends in a short one ok";
+        let mut checked = 0;
+        for tenth in 0..60 {
+            let font_size = px(11. + tenth as f32 * 0.137);
+            for width in [90., 133.3, 171.7, 220.] {
+                let layout = layout_wrapped(
+                    &system,
+                    text,
+                    font_size,
+                    &[text_run(text, "IBM Plex Sans")],
+                    px(width),
+                    None,
+                );
+                let lines = layout.visual_lines.len();
+                if lines < 2 {
+                    continue;
+                }
+                let line_height = font_size * 1.37;
+                let caret = CaretPosition::attached_to_next_cluster(text.len());
+                let bounds = layout
+                    .platform_layout
+                    .caret_bounds(caret, line_height)
+                    .unwrap();
+                assert_eq!(
+                    bounds.origin.y,
+                    line_height * (lines - 1),
+                    "{font_size:?} wide {width}: the caret is on line {}, of {lines}",
+                    bounds.origin.y / line_height,
+                );
+                checked += 1;
+            }
+        }
+        assert!(checked > 100, "{checked}");
     }
 
     #[test]

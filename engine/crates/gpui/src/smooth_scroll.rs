@@ -331,23 +331,30 @@ impl ScrollMotion for WheelMotion {
 
 /// What a glide scrolls.
 pub(crate) enum ScrollTarget {
-    Offset(Rc<RefCell<Point<Pixels>>>),
+    /// A scroll offset, along one axis.
+    Offset(Rc<RefCell<Point<Pixels>>>, crate::Axis),
     List(crate::WeakListState),
 }
 
 impl ScrollTarget {
+    /// How far it's scrolled along its axis, from its start.
     fn top(&self) -> Pixels {
         match self {
-            Self::Offset(offset) => -offset.borrow().y,
+            Self::Offset(offset, crate::Axis::Vertical) => -offset.borrow().y,
+            Self::Offset(offset, crate::Axis::Horizontal) => -offset.borrow().x,
             Self::List(list) => list.upgrade().map_or(px(0.), |list| list.glide_top()),
         }
     }
 
     fn move_by(&self, delta: Pixels, max: Pixels) {
         match self {
-            Self::Offset(offset) => {
+            Self::Offset(offset, axis) => {
                 let mut offset = offset.borrow_mut();
-                offset.y = (offset.y - delta).clamp(-max, px(0.));
+                let along = match axis {
+                    crate::Axis::Vertical => &mut offset.y,
+                    crate::Axis::Horizontal => &mut offset.x,
+                };
+                *along = (*along - delta).clamp(-max, px(0.));
             }
             Self::List(list) => {
                 if let Some(list) = list.upgrade() {
@@ -391,15 +398,25 @@ impl SmoothScroll {
         })
     }
 
-    pub(crate) fn scrolls(&self, offset: &Rc<RefCell<Point<Pixels>>>) -> bool {
-        matches!(&self.target, ScrollTarget::Offset(own) if Rc::ptr_eq(own, offset))
+    /// Whether it scrolls `offset` along `axis`.
+    pub(crate) fn scrolls(&self, offset: &Rc<RefCell<Point<Pixels>>>, axis: crate::Axis) -> bool {
+        matches!(&self.target, ScrollTarget::Offset(own, own_axis) if Rc::ptr_eq(own, offset) && *own_axis == axis)
+    }
+
+    /// The way it scrolls.
+    pub(crate) fn axis(&self) -> crate::Axis {
+        match &self.target {
+            ScrollTarget::Offset(_, axis) => *axis,
+            ScrollTarget::List(_) => crate::Axis::Vertical,
+        }
     }
 
     pub(crate) fn set_unmeasured(&self, above: bool, below: bool) {
         self.unmeasured.set((above, below));
     }
 
-    /// Called from each prepaint.
+    /// Called from each prepaint, with how far it can scroll and how long the view is, along
+    /// its axis.
     pub(crate) fn update(self: &Rc<Self>, max: Pixels, height: Pixels, window: &mut Window) {
         self.max.set(max);
         self.height.set(height);
@@ -726,7 +743,7 @@ mod tests {
 
     #[test]
     fn more_is_painted_where_a_glide_is_going() {
-        let smooth = SmoothScroll::new(ScrollTarget::Offset(Rc::default()));
+        let smooth = SmoothScroll::new(ScrollTarget::Offset(Rc::default(), crate::Axis::Vertical));
         smooth.height.set(px(800.));
         smooth.plan_overscan();
         assert_eq!(smooth.overscan(), (px(160.), px(160.)));

@@ -1169,6 +1169,10 @@ pub(crate) struct PageScroll {
     pub(crate) focused: bool,
 }
 
+/// A scroll area painted as a layer the render thread can move: the layer, how much to paint
+/// before and after the view, and the way it scrolls.
+pub(crate) type ScrollLayerPlan = (ScrollLayerId, (Pixels, Pixels), crate::Axis);
+
 pub(crate) struct DeferredDraw {
     /// Comes from a scroll layer's content but is painted outside it, so it wouldn't follow.
     in_scroll_layer: bool,
@@ -4790,6 +4794,7 @@ impl Window {
     fn scroll_layer_masks(
         &self,
         (above, below): (Pixels, Pixels),
+        axis: crate::Axis,
         mask: &ContentMask<Pixels>,
     ) -> Option<(ContentMask<Pixels>, ContentMask<Pixels>)> {
         if !self.platform_window.supports_scroll_layers() || self.scroll_layer_clip.is_some() {
@@ -4802,20 +4807,28 @@ impl Window {
         let mut painted = mask;
         // The layer is cut where it's seen. What's in it moves.
         painted.clips = Default::default();
-        painted.bounds.origin.y -= above;
-        painted.bounds.size.height += above + below;
+        match axis {
+            crate::Axis::Vertical => {
+                painted.bounds.origin.y -= above;
+                painted.bounds.size.height += above + below;
+            }
+            crate::Axis::Horizontal => {
+                painted.bounds.origin.x -= above;
+                painted.bounds.size.width += above + below;
+            }
+        }
         Some((mask, painted))
     }
 
     /// How much above and below the view to prepare, if a scroll view with `mask` is a layer.
     pub(crate) fn scroll_layer_overscan(
         &self,
-        layer: Option<(ScrollLayerId, (Pixels, Pixels))>,
+        layer: Option<ScrollLayerPlan>,
         mask: &ContentMask<Pixels>,
     ) -> (Pixels, Pixels) {
         layer
-            .filter(|(_, overscan)| self.scroll_layer_masks(*overscan, mask).is_some())
-            .map_or_else(Default::default, |(_, overscan)| overscan)
+            .filter(|(_, overscan, axis)| self.scroll_layer_masks(*overscan, *axis, mask).is_some())
+            .map_or_else(Default::default, |(_, overscan, _)| overscan)
     }
 
     pub(crate) fn in_scroll_layer(&self) -> bool {
@@ -4839,13 +4852,13 @@ impl Window {
     /// Like [`Self::with_content_mask`] for a scroll view in prepaint, as a layer if it can be.
     pub(crate) fn prepaint_scroll_content<R>(
         &mut self,
-        layer: Option<(ScrollLayerId, (Pixels, Pixels))>,
+        layer: Option<ScrollLayerPlan>,
         mask: Option<ContentMask<Pixels>>,
         f: impl FnOnce(&mut Self) -> R,
     ) -> R {
         let masks = layer
             .zip(mask.as_ref())
-            .and_then(|((_, overscan), mask)| self.scroll_layer_masks(overscan, mask));
+            .and_then(|((_, overscan, axis), mask)| self.scroll_layer_masks(overscan, axis, mask));
         match masks {
             Some((clip, painted)) => self.with_scroll_layer(clip, painted, f),
             None => self.with_content_mask(mask, f),
@@ -4855,14 +4868,14 @@ impl Window {
     /// Like [`Self::with_content_mask`] for a scroll view in paint, as a layer if it can be.
     pub(crate) fn paint_scroll_content<R>(
         &mut self,
-        layer: Option<(ScrollLayerId, (Pixels, Pixels))>,
+        layer: Option<ScrollLayerPlan>,
         mask: Option<ContentMask<Pixels>>,
         f: impl FnOnce(&mut Self) -> R,
     ) -> R {
         let masks = layer
             .zip(mask.as_ref())
-            .and_then(|((_, overscan), mask)| self.scroll_layer_masks(overscan, mask));
-        let (Some((id, _)), Some((clip, painted))) = (layer, masks) else {
+            .and_then(|((_, overscan, axis), mask)| self.scroll_layer_masks(overscan, axis, mask));
+        let (Some((id, _, axis)), Some((clip, painted))) = (layer, masks) else {
             return self.with_content_mask(mask, f);
         };
         let start = ScrollLayerStart {
@@ -4874,6 +4887,7 @@ impl Window {
                 .live_scrolls
                 .get(&id)
                 .map(|entry| LiveLayer::new(entry.live.clone(), entry.live.mark_painted())),
+            axis,
         };
         self.next_frame.scene.begin_scroll_layer(start);
         let result = self.with_scroll_layer(clip, painted, f);

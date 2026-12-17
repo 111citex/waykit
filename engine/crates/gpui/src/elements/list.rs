@@ -1858,7 +1858,7 @@ impl StateInner {
             let layer = self
                 .smooth_scroll
                 .as_ref()
-                .map(|smooth| (smooth.layer, smooth.overscan()));
+                .map(|smooth| (smooth.layer, smooth.overscan(), crate::Axis::Vertical));
             let overscan = window.scroll_layer_overscan(layer, &content_mask);
             let item_count = self.items.summary().count;
             let next = window.prepaint_scroll_content(layer, Some(content_mask), |window| {
@@ -2342,7 +2342,7 @@ impl Element for List {
         let layer = self
             .state
             .smooth_scroll()
-            .map(|smooth| (smooth.layer, smooth.overscan()));
+            .map(|smooth| (smooth.layer, smooth.overscan(), crate::Axis::Vertical));
         window.paint_scroll_content(
             layer,
             Some(style.scroll_mask(bounds, window.rem_size(), window.clip_to_corners)),

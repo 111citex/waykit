@@ -3178,6 +3178,16 @@ pub struct Interactivity {
     pub(crate) debug_selector: Option<String>,
 }
 
+/// The one axis `overflow` scrolls along, if it scrolls along just one.
+fn scroll_axis(overflow: &Point<Overflow>) -> Option<crate::Axis> {
+    match (overflow.x, overflow.y) {
+        (Overflow::Scroll, Overflow::Scroll) => None,
+        (Overflow::Scroll, _) => Some(crate::Axis::Horizontal),
+        (_, Overflow::Scroll) => Some(crate::Axis::Vertical),
+        _ => None,
+    }
+}
+
 impl Interactivity {
     /// The scroll position as it is now, where the element keeps it: the scroll handle it
     /// tracks, or its own state. `None` for an element that doesn't scroll.
@@ -3314,14 +3324,21 @@ impl Interactivity {
                     );
                 }
 
+                let overflow = self.base_style.overflow.clone();
+                let axis = match (overflow.x, overflow.y) {
+                    (Some(Overflow::Scroll), y) if y != Some(Overflow::Scroll) => {
+                        crate::Axis::Horizontal
+                    }
+                    _ => crate::Axis::Vertical,
+                };
                 self.smooth_scroll = match (&self.scroll_offset, element_state.as_mut()) {
                     (Some(offset), Some(state)) if self.wants_smooth_scroll => {
                         let kept = state
                             .smooth_scroll
                             .take()
-                            .filter(|smooth| smooth.scrolls(offset));
+                            .filter(|smooth| smooth.scrolls(offset, axis));
                         let smooth = kept.unwrap_or_else(|| {
-                            SmoothScroll::new(ScrollTarget::Offset(offset.clone()))
+                            SmoothScroll::new(ScrollTarget::Offset(offset.clone(), axis))
                         });
                         smooth.plan_overscan();
                         state.smooth_scroll = Some(smooth.clone());
@@ -3512,11 +3529,11 @@ impl Interactivity {
             && self.a11y_synthetic_children.is_none()
     }
 
-    /// The layer to scroll in, if this glides up and down only.
-    fn scroll_layer(&self, style: &Style) -> Option<(crate::ScrollLayerId, (Pixels, Pixels))> {
+    /// The layer to scroll in, if this glides along one axis only.
+    fn scroll_layer(&self, style: &Style) -> Option<crate::window::ScrollLayerPlan> {
         let smooth = self.smooth_scroll.as_ref()?;
-        (style.overflow.y == Overflow::Scroll && style.overflow.x != Overflow::Scroll)
-            .then(|| (smooth.layer, smooth.overscan()))
+        (scroll_axis(&style.overflow) == Some(smooth.axis()))
+            .then(|| (smooth.layer, smooth.overscan(), smooth.axis()))
     }
 
     fn clamp_scroll_position(
@@ -3584,7 +3601,11 @@ impl Interactivity {
                 // `update` may run `follow` later, which borrows this again.
                 let offset = *scroll_offset;
                 drop(scroll_offset);
-                smooth.update(scroll_max.y, bounds.size.height, window);
+                let (max, length) = match smooth.axis() {
+                    crate::Axis::Vertical => (scroll_max.y, bounds.size.height),
+                    crate::Axis::Horizontal => (scroll_max.x, bounds.size.width),
+                };
+                smooth.update(max, length, window);
                 return offset;
             }
             *scroll_offset
@@ -4562,12 +4583,16 @@ impl Interactivity {
                         }
                     }
                     if let Some(smooth) = &smooth {
+                        let along = match smooth.axis() {
+                            crate::Axis::Vertical => &mut delta_y,
+                            crate::Axis::Horizontal => &mut delta_x,
+                        };
                         if event.delta.precise() {
                             // A touchpad already moves smoothly.
                             smooth.stop(window.scale_factor());
-                        } else if !delta_y.is_zero() {
-                            smooth.scroll_by(-delta_y, current_view, window);
-                            delta_y = Pixels::ZERO;
+                        } else if !along.is_zero() {
+                            smooth.scroll_by(-*along, current_view, window);
+                            *along = Pixels::ZERO;
                         }
                     }
                     let mut scroll_offset = scroll_offset.borrow_mut();

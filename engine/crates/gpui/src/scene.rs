@@ -5,7 +5,7 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
 use crate::{
-    AtlasTextureId, AtlasTile, Background, Bounds, ContentMask, Corners, Edges, EntityId,
+    AtlasTextureId, AtlasTile, Axis, Background, Bounds, ContentMask, Corners, Edges, EntityId,
     LiveLayer, Pixels, Point, Radians, ScaledFilter, ScaledPixels, Size, bounds_tree::BoundsTree,
     point,
 };
@@ -92,6 +92,8 @@ pub(crate) struct ScrollLayerStart {
     pub(crate) clip: ContentMask<ScaledPixels>,
     pub(crate) painted: Bounds<ScaledPixels>,
     pub(crate) live: Option<LiveLayer>,
+    /// The way it scrolls.
+    pub(crate) axis: Axis,
 }
 
 /// A scrolling list's content, with more painted than fits in the view. Moving it by whole device
@@ -107,9 +109,19 @@ pub(crate) struct ScrollLayer {
     pub(crate) painted: Bounds<ScaledPixels>,
     pub(crate) movable: bool,
     pub(crate) live: Option<LiveLayer>,
-    /// How far it has moved since it was painted. The render thread's to set.
+    /// How far it has moved since it was painted, along its axis. The render thread's to set.
     pub(crate) live_offset: ScaledPixels,
+    /// The way it scrolls.
+    pub(crate) axis: Axis,
     content: LayerContent,
+}
+
+/// `distance` along `axis`.
+fn along(axis: Axis, distance: ScaledPixels) -> Point<ScaledPixels> {
+    match axis {
+        Axis::Vertical => point(ScaledPixels(0.), distance),
+        Axis::Horizontal => point(distance, ScaledPixels(0.)),
+    }
 }
 
 impl ScrollLayer {
@@ -126,6 +138,8 @@ struct ScrollLink {
     id: ScrollLayerId,
     ratio: f32,
     offset: ScaledPixels,
+    /// The way the layer it follows scrolls.
+    axis: Axis,
     content: LayerContent,
 }
 
@@ -145,16 +159,16 @@ struct LayerContent {
 fn move_into_view(
     bounds: &mut Bounds<ScaledPixels>,
     content_mask: &mut ContentMask<ScaledPixels>,
-    offset: ScaledPixels,
+    offset: Point<ScaledPixels>,
     clip: &Option<ContentMask<ScaledPixels>>,
 ) -> bool {
-    bounds.origin.y = bounds.origin.y + offset;
+    bounds.origin = bounds.origin + offset;
     // Without a clip of its own, what moves stays in the mask it was painted with.
     if let Some(clip) = clip {
-        content_mask.bounds.origin.y = content_mask.bounds.origin.y + offset;
+        content_mask.bounds.origin = content_mask.bounds.origin + offset;
         content_mask.bounds = content_mask.bounds.intersect(&clip.bounds);
         for own in &mut content_mask.clips {
-            own.bounds.origin.y = own.bounds.origin.y + offset;
+            own.bounds.origin = own.bounds.origin + offset;
         }
         content_mask.add_clips(&clip.clips);
     }
@@ -530,6 +544,7 @@ impl Scene {
             movable: !inside,
             live: start.live.clone(),
             live_offset: ScaledPixels(0.),
+            axis: start.axis,
             content: LayerContent::default(),
         });
         self.paint_operations
@@ -552,6 +567,7 @@ impl Scene {
             id,
             ratio,
             offset: ScaledPixels(0.),
+            axis: Axis::Vertical,
             content: LayerContent::default(),
         });
         self.paint_operations
@@ -591,6 +607,7 @@ impl Scene {
             },
             painted: bounds(-500., 1100.),
             live: Some(LiveLayer::new(live.clone(), live.mark_painted())),
+            axis: Axis::Vertical,
         });
         scene.end_scroll_layer();
         scene.finish();
@@ -609,11 +626,18 @@ impl Scene {
             let Some(live) = &layer.live else { continue };
             let tag = live.painted_at;
             // The moves that take the view to the edges of what's painted.
-            let lowest = tag - (layer.clip.bounds.top() - layer.painted.top()).0.floor() as i64;
-            let highest = tag
-                + (layer.painted.bottom() - layer.clip.bounds.bottom())
-                    .0
-                    .floor() as i64;
+            let (before, after) = match layer.axis {
+                Axis::Vertical => (
+                    layer.clip.bounds.top() - layer.painted.top(),
+                    layer.painted.bottom() - layer.clip.bounds.bottom(),
+                ),
+                Axis::Horizontal => (
+                    layer.clip.bounds.left() - layer.painted.left(),
+                    layer.painted.right() - layer.clip.bounds.right(),
+                ),
+            };
+            let lowest = tag - before.0.floor() as i64;
+            let highest = tag + after.0.floor() as i64;
             let step = live.live.advance(now, tag, lowest, highest);
             if layer.movable {
                 let moved = step.moved.clamp(lowest, highest) - tag;
@@ -626,6 +650,9 @@ impl Scene {
             let layer = self.scroll_layers.iter().find(|layer| layer.id == link.id);
             let scrolled = layer.map_or(0., |layer| -layer.live_offset.0);
             link.offset = ScaledPixels((scrolled * link.ratio).round());
+            if let Some(layer) = layer {
+                link.axis = layer.axis;
+            }
         }
         advance
     }
@@ -637,10 +664,16 @@ impl Scene {
         }
         let layers = std::mem::take(&mut self.scroll_layers)
             .into_iter()
-            .map(|layer| (layer.live_offset, Some(layer.clip), layer.content));
+            .map(|layer| {
+                (
+                    along(layer.axis, layer.live_offset),
+                    Some(layer.clip),
+                    layer.content,
+                )
+            });
         let links = std::mem::take(&mut self.scroll_links)
             .into_iter()
-            .map(|link| (link.offset, None, link.content));
+            .map(|link| (along(link.axis, link.offset), None, link.content));
         for (offset, clip, content) in layers.chain(links) {
             macro_rules! bring_in {
                 ($($list:ident),*) => {
@@ -658,7 +691,7 @@ impl Scene {
             self.shadows
                 .extend(content.shadows.into_iter().filter_map(|mut shadow| {
                     // An inset shadow's shape is worked out from this.
-                    shadow.element_bounds.origin.y = shadow.element_bounds.origin.y + offset;
+                    shadow.element_bounds.origin = shadow.element_bounds.origin + offset;
                     move_into_view(&mut shadow.bounds, &mut shadow.content_mask, offset, &clip)
                         .then_some(shadow)
                 }));
@@ -668,7 +701,7 @@ impl Scene {
                         return None;
                     }
                     for vertex in &mut path.vertices {
-                        vertex.xy_position.y = vertex.xy_position.y + offset;
+                        vertex.xy_position = vertex.xy_position + offset;
                     }
                     Some(path)
                 }));
@@ -1982,6 +2015,7 @@ mod tests {
             },
             painted,
             live: None,
+            axis: Axis::Vertical,
         });
         for ix in -20..40 {
             scene.insert_primitive(row(ix as f32 * 20. - scrolled, painted));
@@ -2062,6 +2096,7 @@ mod tests {
             },
             painted: layer_bounds(0., 100.),
             live: None,
+            axis: Axis::Vertical,
         });
         scene.insert_primitive(backdrop());
         scene.end_scroll_layer();

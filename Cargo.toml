@@ -3,7 +3,7 @@ name = "waykit"
 version = "0.0.0"
 edition = "2024"
 description = "A native UI toolkit for Wayland"
-license = "LGPL-3.0-or-later"
+license = "MPL-2.0"
 repository = "https://github.com/111citex/waykit"
 publish = false
 

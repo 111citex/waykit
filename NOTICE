@@ -1,15 +1,10 @@
 waykit
 Copyright (C) 2026 Mohamed A.
+https://github.com/111citex/waykit
 
-waykit is free software: you can redistribute it and/or modify it under the
-terms of the GNU Lesser General Public License as published by the Free
-Software Foundation, either version 3 of the License, or (at your option) any
-later version. See COPYING.LESSER and COPYING.
-
-Additional term under section 7(b) of the GNU General Public License, version
-3: the following author attribution must be preserved.
-
-    waykit by Mohamed A., https://github.com/111citex/waykit
+This Source Code Form is subject to the terms of the Mozilla Public License,
+v. 2.0. If a copy of the MPL was not distributed with this file, You can
+obtain one at https://mozilla.org/MPL/2.0/. See LICENSE.
 
 The engine directory is a modified version of gpui-ce
 (https://github.com/gpui-ce/gpui-ce, commit

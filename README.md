@@ -61,9 +61,9 @@ default, and fit in with the rest of the desktop. It is built on
 | | Steppers | Working |
 | | Alerts | Working |
 | | Toasts, in Apple's style (Apple has none of its own) | Working |
+| | Tables, date pickers | Planned |
 | Tools | A performance inspector the app can turn on (frames, slowest views, memory, CPU, threads) | Working |
 | Keyboard | Shortcuts for a focused component, the whole app, or from other apps (`global-shortcuts` feature, on by default) | Working |
-| | Tables, date pickers | Planned |
 | Theming | Meteorite Gray, Black, and White, switchable while running | Working |
 | | Following GTK and Qt colors, including when they change | Working |
 | Media | Video and sound playback (`video` feature, on by default) | Working |
@@ -130,9 +130,9 @@ from gpui-fast. waykit's other optimizations were developed separately from it.
 
 ## License
 
-waykit will be released under the GNU Lesser General Public License, version 3 or later, with an
-attribution notice requiring that credit to **Mohamed A.** and a link to
-[this repository](https://github.com/111citex/waykit) be preserved.
+waykit is under the [Mozilla Public License, version 2.0](LICENSE). Applications can use it
+whatever their own license; changes to waykit's own files are shared under the same license.
+Copyright © 2026 **Mohamed A.**
 
 The engine is a modified version of gpui-ce, and remains under the Apache License, version 2.0.
 Code adapted from gpui-fast is under the same license, and keeps gpui-fast's notices. The Onest

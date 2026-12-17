@@ -55,12 +55,58 @@ impl Application {
         let inspector = self.inspector;
         self.inner.run(move |cx| {
             bind_text_keys(cx);
+            bind_focus_keys(cx);
             if let Some(keys) = inspector {
                 inspector::install(keys, cx);
             }
             on_start(cx);
         })
     }
+}
+
+gpui::actions!(
+    waykit,
+    [
+        /// Moves the keyboard's focus to the next control that takes it.
+        FocusNext,
+        /// Moves the keyboard's focus to the control before.
+        FocusPrevious
+    ]
+);
+
+/// Tab and Shift + Tab move between controls, in every window. A text box that takes Tab
+/// itself keeps it, as its own binding is closer to it.
+pub(crate) fn bind_focus_keys(cx: &mut App) {
+    cx.bind_keys([
+        KeyBinding::new("tab", FocusNext, None),
+        KeyBinding::new("shift-tab", FocusPrevious, None),
+    ]);
+    // The window the key went to is busy dispatching it, so focus moves just after.
+    fn move_focus(forward: bool, cx: &mut App) {
+        let Some(id) = cx.updating_window() else {
+            return;
+        };
+        cx.defer(move |cx| {
+            let Some(window) = cx
+                .windows()
+                .into_iter()
+                .find(|window| window.window_id() == id)
+            else {
+                return;
+            };
+            window
+                .update(cx, |_, window, cx| {
+                    if forward {
+                        window.focus_next(cx)
+                    } else {
+                        window.focus_prev(cx)
+                    }
+                })
+                .ok();
+        });
+    }
+    cx.on_action(|_: &FocusNext, cx| move_focus(true, cx));
+    cx.on_action(|_: &FocusPrevious, cx| move_focus(false, cx));
 }
 
 /// The keys that edit text, in every text box: the engine's, and Shift + Enter for a new line

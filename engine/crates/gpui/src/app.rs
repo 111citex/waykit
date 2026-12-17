@@ -1593,6 +1593,12 @@ impl App {
         self.platform.active_window()
     }
 
+    /// The window being updated now, such as the one an action is being dispatched in. A
+    /// window is lent out while it's updated, so update it after, with [`App::defer`].
+    pub fn updating_window(&self) -> Option<WindowId> {
+        self.window_update_stack.last().copied()
+    }
+
     /// Opens a window and builds its root view.
     ///
     /// `build_root_view` runs once, with the new [`Window`] and the [`App`], and returns

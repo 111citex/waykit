@@ -497,9 +497,8 @@ mod tests {
             segment: 1,
             disabled: false,
         });
-        // Clicking it gives it the keyboard's focus, as Tab would.
-        cx.simulate_click(point(px(2. + 150.), px(10.)), Modifiers::default());
-        assert_eq!(page.read_with(cx, |page, _| page.segment), 1);
+        cx.update(|_, cx| crate::bind_focus_keys(cx));
+        cx.simulate_keystrokes("tab");
         cx.simulate_keystrokes("right");
         assert_eq!(page.read_with(cx, |page, _| page.segment), 2);
         cx.simulate_keystrokes("right");
@@ -510,6 +509,75 @@ mod tests {
         );
         cx.simulate_keystrokes("left left");
         assert_eq!(page.read_with(cx, |page, _| page.segment), 0);
+    }
+
+    /// A button and a checkbox, counting presses.
+    struct Keys {
+        pressed: usize,
+        checked: bool,
+    }
+
+    impl Render for Keys {
+        fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+            let page = cx.entity().downgrade();
+            div()
+                .child(
+                    super::super::Button::new("button", "Press").on_click(cx.listener(
+                        |this, _, _, cx| {
+                            this.pressed += 1;
+                            cx.notify();
+                        },
+                    )),
+                )
+                .child(
+                    Checkbox::new("check", "Check", self.checked).on_change(move |on, _, cx| {
+                        page.update(cx, |page, cx| {
+                            page.checked = on;
+                            cx.notify();
+                        })
+                        .ok();
+                    }),
+                )
+        }
+    }
+
+    /// Presses and lets go of `key`, as a keyboard does.
+    fn press_key(cx: &mut gpui::VisualTestContext, key: &str) {
+        cx.simulate_keystrokes(key);
+        let keystroke = gpui::Keystroke::parse(key).unwrap();
+        cx.update(|window, cx| {
+            window.dispatch_event(
+                gpui::PlatformInput::KeyUp(gpui::KeyUpEvent { keystroke }),
+                cx,
+            );
+        });
+        cx.run_until_parked();
+    }
+
+    #[gpui::test]
+    fn tab_reaches_controls_and_space_or_enter_presses_them(cx: &mut TestAppContext) {
+        let (page, cx) = cx.add_window_view(|_, _| Keys {
+            pressed: 0,
+            checked: false,
+        });
+        cx.update(|_, cx| crate::bind_focus_keys(cx));
+        let state = |cx: &mut gpui::VisualTestContext| {
+            page.read_with(cx, |page, _| (page.pressed, page.checked))
+        };
+        // Nothing has focus, so Space does nothing.
+        press_key(cx, "space");
+        assert_eq!(state(cx), (0, false));
+        press_key(cx, "tab");
+        press_key(cx, "space");
+        assert_eq!(state(cx), (1, false), "Tab reaches the button first");
+        press_key(cx, "enter");
+        assert_eq!(state(cx), (2, false));
+        press_key(cx, "tab");
+        press_key(cx, "space");
+        assert_eq!(state(cx), (2, true), "then the checkbox");
+        press_key(cx, "shift-tab");
+        press_key(cx, "enter");
+        assert_eq!(state(cx), (3, true), "Shift + Tab goes back to the button");
     }
 
     #[gpui::test]

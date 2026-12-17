@@ -624,6 +624,8 @@ impl EditableTextElement {
 
         let ime_handler = ElementInputHandler::new(inner_bounds, entity.clone());
         window.handle_input(&prepaint.focus_handle, ime_handler, cx);
+        // Tab reaches it.
+        window.insert_tab_stop(&prepaint.focus_handle);
 
         window.on_mouse_event({
             let focus_handle = prepaint.focus_handle.clone();
@@ -1932,6 +1934,63 @@ mod tests {
             assert_ne!(upstream.x, downstream.x);
 
             fixture.assert_selection(caret.index, caret.index);
+        }
+    }
+
+    /// The placeholder is laid out where the text would be, but clicks, drags, double clicks
+    /// and keys over it keep the caret at the start of the empty text.
+    #[test]
+    fn the_caret_never_lands_in_the_placeholder() {
+        let mut fixture = BidiInputFixture::new_with_configuration(
+            "",
+            8.0,
+            320.0,
+            false,
+            1.0,
+            LayoutDirection::Auto,
+            None,
+            Some("Write a longer message here"),
+        );
+        let origin = fixture.origin();
+        let middle = fixture.line_height() / 2.;
+        let at = |x: f32| point(origin.x + px(x), origin.y + middle);
+        let visible = |fixture: &mut BidiInputFixture| {
+            fixture
+                .cx
+                .update(|cx| fixture.input.read(cx).visible_caret().index)
+        };
+
+        fixture.down(at(60.));
+        fixture.drag_to(at(150.));
+        assert_eq!(visible(&mut fixture), 0, "dragging over the placeholder");
+        fixture.dispatch(PlatformInput::MouseUp(MouseUpEvent {
+            position: at(150.),
+            button: MouseButton::Left,
+            click_count: 1,
+            ..Default::default()
+        }));
+        fixture.assert_selection(0, 0);
+
+        for click_count in [2, 3] {
+            fixture.dispatch(PlatformInput::MouseDown(MouseDownEvent {
+                position: at(100.),
+                button: MouseButton::Left,
+                click_count,
+                ..Default::default()
+            }));
+            fixture.dispatch(PlatformInput::MouseUp(MouseUpEvent {
+                position: at(100.),
+                button: MouseButton::Left,
+                click_count,
+                ..Default::default()
+            }));
+            fixture.assert_selection(0, 0);
+        }
+
+        for key in ["end", "right", "shift-end", "shift-right", "ctrl-a"] {
+            fixture.key_down(key);
+            fixture.assert_selection(0, 0);
+            assert_eq!(visible(&mut fixture), 0, "after {key}");
         }
     }
 

@@ -6849,6 +6849,13 @@ impl Window {
         self.next_frame.dispatch_tree.set_key_context(context);
     }
 
+    /// Puts `focus_handle` in the tab order, where the element being painted is, if it's a tab
+    /// stop. Elements that track focus do this themselves. Call it while painting.
+    pub fn insert_tab_stop(&mut self, focus_handle: &FocusHandle) {
+        self.invalidator.debug_assert_paint();
+        self.next_frame.tab_stops.insert(focus_handle);
+    }
+
     /// Sets the focus handle for the current element. This handle will be used to manage focus state
     /// and keyboard event dispatch for the element.
     ///

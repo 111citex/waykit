@@ -70,7 +70,9 @@ gpui::actions!(
         /// Moves the keyboard's focus to the next control that takes it.
         FocusNext,
         /// Moves the keyboard's focus to the control before.
-        FocusPrevious
+        FocusPrevious,
+        /// Starts a new line in a text area, where Enter sends.
+        NewLine
     ]
 );
 
@@ -111,14 +113,16 @@ pub(crate) fn bind_focus_keys(cx: &mut App) {
 
 /// The keys that edit text, in every text box: the engine's, and Shift + Enter for a new line
 /// where Enter sends.
-fn bind_text_keys(cx: &mut App) {
-    use gpui_elements::editable_text::actions::{DEFAULT_INPUT_CONTEXT, Enter, default_bindings};
+pub(crate) fn bind_text_keys(cx: &mut App) {
+    use gpui_elements::editable_text::actions::{DEFAULT_INPUT_CONTEXT, default_bindings};
     cx.bind_keys(default_bindings().as_keybindings(Some(DEFAULT_INPUT_CONTEXT)));
-    cx.bind_keys([KeyBinding::new(
-        "shift-enter",
-        Enter,
-        Some(DEFAULT_INPUT_CONTEXT),
-    )]);
+    cx.bind_keys([
+        KeyBinding::new("shift-enter", NewLine, Some(DEFAULT_INPUT_CONTEXT)),
+        // Tab leaves a text box for the next control, as in Apple's text fields, rather than
+        // typing a tab.
+        KeyBinding::new("tab", FocusNext, Some(DEFAULT_INPUT_CONTEXT)),
+        KeyBinding::new("shift-tab", FocusPrevious, Some(DEFAULT_INPUT_CONTEXT)),
+    ]);
 }
 
 pub mod components;

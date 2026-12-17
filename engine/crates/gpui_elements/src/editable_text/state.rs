@@ -92,6 +92,13 @@ impl EventEmitter<CaretNotify> for EditableTextState {}
 pub struct TextChanged;
 impl EventEmitter<TextChanged> for EditableTextState {}
 
+impl EditableTextState {
+    /// Sets whether Tab reaches it. It does unless told otherwise.
+    pub fn set_tab_stop(&mut self, tab_stop: bool) {
+        self.focus_handle = self.focus_handle.clone().tab_stop(tab_stop);
+    }
+}
+
 impl Focusable for EditableTextState {
     fn focus_handle(&self, _: &App) -> FocusHandle {
         self.focus_handle.clone()
@@ -172,7 +179,8 @@ impl EditableTextState {
             last_click_position: None,
             click_count: 0,
 
-            focus_handle: cx.focus_handle(),
+            // Tab reaches a text box, unless told otherwise.
+            focus_handle: cx.focus_handle().tab_stop(true),
             blur_subscription: None,
             // TODO: what is the best way to give users access to configure this via element
             history: Some(EditableTextHistory::default()),
@@ -215,8 +223,14 @@ impl EditableTextState {
     }
 
     fn set_selection(&mut self, selection: impl Into<CaretSelection>) {
+        // Kept within the text: where it's empty, what's laid out is the placeholder, and a
+        // click or a double click there mustn't land in it.
+        let mut selection = selection.into();
+        let storage_len = self.storage.content_utf8().len();
+        selection.caret.index = selection.caret.index.min(storage_len);
+        selection.anchor.index = selection.anchor.index.min(storage_len);
         self.selection_movement = CaretSelectionMovement {
-            result: selection.into(),
+            result: selection,
             vertical_navigation_x: None,
         };
     }
@@ -248,7 +262,10 @@ impl EditableTextState {
 
     pub(super) fn visible_caret(&self) -> CaretPosition {
         match self.selection_drag_visual_caret {
-            Some(drag_caret) if drag_caret.selection == self.selection_movement.result => {
+            Some(drag_caret)
+                if drag_caret.selection == self.selection_movement.result
+                    && drag_caret.position.index <= self.storage.content_utf8().len() =>
+            {
                 drag_caret.position
             }
             _ => self.caret_selection().caret,

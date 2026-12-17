@@ -1254,6 +1254,7 @@ impl DebugBounds {
             .map(|(_, bounds)| bounds)
     }
 
+    #[cfg(test)]
     pub(crate) fn contains_key(&self, selector: &str) -> bool {
         self.get(selector).is_some()
     }

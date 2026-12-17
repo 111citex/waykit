@@ -233,6 +233,8 @@ struct PrelayoutState {
 #[doc(hidden)]
 pub struct LayoutState {
     layout_id: LayoutId,
+    /// The node the text itself is laid out at, inside the element's own.
+    text_layout_id: Option<LayoutId>,
     state: Entity<EditableTextState>,
     caret: Entity<Caret>,
 }
@@ -375,15 +377,17 @@ impl Element for EditableTextElement {
             });
         }
 
+        let mut text_layout = None;
         let layout_id = self.interactivity.request_layout(
             global_id,
             inspector_id,
             window,
             cx,
             |style, window, cx| {
-                window.with_text_style(style.text_style().cloned(), move |window| {
+                window.with_text_style(style.text_style().cloned(), |window| {
                     let text_layout_id =
                         prelayout.perform_text_layout(style.effective_unicode_bidi(), window);
+                    text_layout = Some(text_layout_id);
                     window.request_layout(style.clone(), Some(text_layout_id), cx)
                 })
             },
@@ -394,6 +398,7 @@ impl Element for EditableTextElement {
             layout_id,
             LayoutState {
                 layout_id,
+                text_layout_id: text_layout,
                 state: entity,
                 caret,
             },
@@ -410,6 +415,19 @@ impl Element for EditableTextElement {
         cx: &mut App,
     ) -> Self::PrepaintState {
         let bounds = window.parent_relative_layout_bounds(request_layout.layout_id);
+        if let Some(text_layout_id) = request_layout.text_layout_id {
+            let width = window.layout_bounds(text_layout_id).size.width;
+            fit_to_width(&request_layout.state, width, window, cx);
+        }
+        // Follows the caret now, from the text as just laid out, rather than next frame from
+        // the layout before the edit.
+        if let Some(scroll_offset) = self.interactivity.scroll_offset_now()
+            && let Some(offset) = request_layout
+                .state
+                .update(cx, |state, _| state.take_caret_scroll(-scroll_offset))
+        {
+            self.interactivity.move_scroll_offset(-offset);
+        }
 
         // should reflect the text content layout size of the stored text,
         // so that scrolling can take it into account during prepaint.
@@ -796,7 +814,11 @@ impl PrelayoutState {
                 // request_measured_layout caches this scope for processing later
                 // between layout and prepaint, so we cannot copy or move these values to the outer scope.
                 self.state.update(cx, move |state, cx| {
+                    // Where the view was is kept: it's only known again in prepaint, and the
+                    // caret is scrolled to before that.
+                    let scroll_bounds = state.layout_data.scroll_bounds;
                     state.layout_data = layout_data;
+                    state.layout_data.scroll_bounds = scroll_bounds;
                     if state.layout_data.next_scroll_offset.is_some() {
                         cx.notify();
                     }
@@ -895,6 +917,70 @@ impl PrepaintElements {
     }
 }
 
+/// Shapes the text again at `width`, the width it's drawn at, if it was last shaped at another.
+///
+/// The layout engine can ask a measured node about several widths in a frame, the width its
+/// content would take among them, and the text keeps the shape of whichever it was asked last.
+fn fit_to_width(
+    state: &Entity<EditableTextState>,
+    width: Pixels,
+    window: &mut Window,
+    cx: &mut App,
+) {
+    let layout = &state.read(cx).layout_data;
+    let shaped = &layout.state;
+    if layout.document.is_none() || shaped.text_style.text_overflow.is_some() {
+        return;
+    }
+    let wanted = match shaped.text_style.white_space {
+        gpui::WhiteSpace::Nowrap => None,
+        gpui::WhiteSpace::Normal => Some(width),
+    };
+    let same = match (wanted, shaped.options.wrap_width) {
+        (Some(wanted), Some(shaped)) => (wanted - shaped).abs() < px(0.5),
+        (None, None) => shaped.options.alignment_width.is_some(),
+        _ => false,
+    };
+    if same {
+        return;
+    }
+    let options = TextLayoutOptions {
+        wrap_width: wanted,
+        alignment_width: Some(width),
+        ..shaped.options
+    };
+    let runs = [gpui::TextRun {
+        len: shaped.source.len(),
+        font: shaped.text_style.font(),
+        color: shaped.text_style.color,
+        background_color: None,
+        underline: None,
+        strikethrough: None,
+        letter_spacing: None,
+    }];
+    let (source, font_size, line_height) =
+        (shaped.source.clone(), shaped.font_size, shaped.line_height);
+    let Ok(document) = window
+        .text_system()
+        .shape_text_with_options(source, font_size, &runs, options)
+    else {
+        return;
+    };
+    let size = document.size(line_height);
+    let document_offset = if window.resolved_direction().is_rtl() {
+        editable_document_offset(&document, line_height)
+    } else {
+        Point::default()
+    };
+    state.update(cx, |state, _| {
+        let layout = &mut state.layout_data;
+        layout.document = Some(Arc::new(document));
+        layout.document_offset = document_offset;
+        layout.state.options = options;
+        layout.state.size = Some(size);
+    });
+}
+
 fn editable_document_offset(document: &ShapedText, line_height: Pixels) -> Point<Pixels> {
     let mut left = Pixels::ZERO;
 
@@ -977,6 +1063,102 @@ mod tests {
                         input.whitespace_nowrap().overflow_x_scroll()
                     }),
             )
+        }
+    }
+
+    /// A message box as chat apps lay it out: in a row, taking the room the row leaves.
+    struct ComposerView {
+        input: Entity<EditableTextState>,
+        scroll: gpui::ScrollHandle,
+    }
+
+    impl Render for ComposerView {
+        fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+            div()
+                .w(px(320.))
+                .flex()
+                .items_end()
+                .gap(px(10.))
+                .child(
+                    div()
+                        .relative()
+                        .flex_1()
+                        .min_w_0()
+                        .py(px(5.))
+                        .line_height(px(20.))
+                        .child(
+                            text_area("message")
+                                .state(self.input.downgrade())
+                                .w_full()
+                                .max_h(px(160.))
+                                .overflow_y_scroll()
+                                .track_scroll(&self.scroll)
+                                .smooth_scroll()
+                                .text_size(px(15.)),
+                        ),
+                )
+                .child(div().flex_none().size(px(30.)))
+        }
+    }
+
+    #[test]
+    fn text_in_a_row_wraps_at_the_width_it_is_drawn_at() {
+        let system = ParleyTextSystem::new(SwashGlyphRasterizer::default())
+            .with_fallback_families(["IBM Plex Sans"]);
+        system
+            .add_fonts(vec![Cow::Borrowed(*gpui_fonts::IBM_PLEX)])
+            .unwrap();
+        let mut cx = HeadlessAppContext::new(Arc::new(system));
+        let text = "A long message that has to wrap onto a few lines in the message box";
+        let input =
+            cx.update(|cx| cx.new(|cx| EditableTextState::new(StringStorage::from(text), cx)));
+        cx.open_window(size(px(500.), px(300.)), |_, cx| {
+            cx.new(|_| ComposerView {
+                input: input.clone(),
+                scroll: gpui::ScrollHandle::new(),
+            })
+        })
+        .unwrap();
+        cx.run_until_parked();
+        let words = " and then more words until it needs a few more lines than before".repeat(6);
+        let typed_so_far: Vec<String> = (0..words.len())
+            .filter(|end| words.is_char_boundary(*end))
+            .map(|end| words[..end].to_string())
+            .collect();
+        for typed in typed_so_far.iter().map(String::as_str) {
+            cx.update(|cx| {
+                input.update(cx, |state, cx| {
+                    let text = format!("{text}{typed}");
+                    state.emplace(&text, cx);
+                })
+            });
+            cx.run_until_parked();
+            let (wrap_width, lines) = cx.update(|cx| {
+                let layout = &input.read(cx).layout_data;
+                (
+                    layout.state.options.wrap_width,
+                    layout.document.as_ref().unwrap().visual_lines().len(),
+                )
+            });
+            // The row, less the gap and the button beside the box.
+            assert!(lines > 1, "{typed:?}: {lines} lines");
+            assert_eq!(wrap_width, Some(px(280.)), "{typed:?}");
+            // Typing past the box's height scrolls it, so the caret's line is in view.
+            let (caret, view, line_height) = cx.update(|cx| {
+                let state = input.read(cx);
+                let layout = &state.layout_data;
+                (
+                    state.find_point_for_caret(state.visible_caret()),
+                    layout.scroll_bounds,
+                    layout.line_height,
+                )
+            });
+            assert!(
+                caret.y >= view.top() - px(0.5) && caret.y + line_height <= view.bottom() + px(0.5),
+                "{} lines: the caret at {:?} is out of {view:?}",
+                lines,
+                caret.y,
+            );
         }
     }
 

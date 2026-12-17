@@ -3179,6 +3179,23 @@ pub struct Interactivity {
 }
 
 impl Interactivity {
+    /// The scroll position as it is now, where the element keeps it: the scroll handle it
+    /// tracks, or its own state. `None` for an element that doesn't scroll.
+    ///
+    /// Unlike [`Self::set_scroll_offset`], this and [`Self::move_scroll_offset`] can be used
+    /// once the element's layout has been requested, as in `prepaint`, before
+    /// [`Self::prepaint`].
+    pub fn scroll_offset_now(&self) -> Option<Point<Pixels>> {
+        Some(*self.scroll_offset.as_ref()?.borrow())
+    }
+
+    /// Moves the scroll position from here on. See [`Self::scroll_offset_now`].
+    pub fn move_scroll_offset(&self, point: Point<Pixels>) {
+        if let Some(offset) = &self.scroll_offset {
+            *offset.borrow_mut() = point;
+        }
+    }
+
     /// Sets the scroll offset of the element, for use during layout.
     ///
     /// Does nothing unless the element's style has `overflow` set to scroll on an axis. Call it from

@@ -78,6 +78,9 @@ pub struct EditableTextState {
     accessibility_text_metrics: AccessibilityTextMetrics,
 
     pub(super) layout_data: EditableTextLayoutResult,
+    /// The caret moved, or the text changed, and the view should follow the caret once the
+    /// text is laid out again. See [`Self::take_caret_scroll`].
+    caret_scroll_pending: bool,
 }
 
 impl EventEmitter<CaretNotify> for EditableTextState {}
@@ -176,6 +179,7 @@ impl EditableTextState {
             accessibility_text_metrics,
 
             layout_data: EditableTextLayoutResult::default(),
+            caret_scroll_pending: false,
         }
     }
 
@@ -368,6 +372,7 @@ impl EditableTextState {
 
         self.set_selection(CaretPosition::from((end_pos, affinity)));
         self.marked_range = None;
+        self.scroll_to_caret();
     }
 
     fn emit_text_changed(&self, cx: &mut Context<Self>) {
@@ -510,7 +515,7 @@ impl EditableTextState {
         document.caret_movement(endpoint, target_edge, None).result
     }
 
-    fn find_point_for_caret(&self, caret: CaretPosition) -> Point<Pixels> {
+    pub(super) fn find_point_for_caret(&self, caret: CaretPosition) -> Point<Pixels> {
         self.point_for_caret(caret).unwrap_or_default()
     }
 
@@ -560,13 +565,25 @@ impl EditableTextState {
 
 // Internal user action / logical processors
 impl EditableTextState {
+    /// Has the view follow the caret, once the text is laid out as it now is.
     fn scroll_to_caret(&mut self) {
-        if self.layout_data.scroll_bounds.is_empty() {
-            return;
+        self.caret_scroll_pending = true;
+    }
+
+    /// Where the view should scroll to show the caret, from the layout just made, if the caret
+    /// moved or the text changed since and the caret is out of view. In the positive space, as
+    /// [`EditableTextLayoutResult::scroll_bounds`] is.
+    /// `scrolled_to` is where the view is scrolled to now, in the positive space.
+    pub(super) fn take_caret_scroll(
+        &mut self,
+        scrolled_to: Point<Pixels>,
+    ) -> Option<Point<Pixels>> {
+        if !self.caret_scroll_pending || self.layout_data.scroll_bounds.is_empty() {
+            return None;
         }
-        let Some(content_size) = self.layout_data.state.size else {
-            return;
-        };
+        self.caret_scroll_pending = false;
+        self.layout_data.scroll_bounds.origin = scrolled_to;
+        let content_size = self.layout_data.state.size?;
 
         // point will be relative to content_size, and may or may not be within the current scroll_bounds
         let point = self.find_point_for_caret(self.visible_caret());
@@ -575,8 +592,10 @@ impl EditableTextState {
         // positive real number space (interactivity stores it in the negatives)
         let mut scroll_offset = Cow::Borrowed(&self.layout_data.scroll_bounds.origin);
 
-        if self.layout_data.scroll_bounds.contains(&point) {
-            return;
+        if self.layout_data.scroll_bounds.contains(&point)
+            && point.y + self.layout_data.line_height <= self.layout_data.scroll_bounds.bottom()
+        {
+            return None;
         }
 
         // No existing "shift bounds origin so <point> is contained", but that is effectively what this does
@@ -597,11 +616,12 @@ impl EditableTextState {
             scroll_offset.to_mut().y += delta;
         }
 
-        if let Cow::Owned(mut offset) = scroll_offset {
-            offset.x = offset.x.clamp(Pixels::ZERO, content_size.width);
-            offset.y = offset.y.clamp(Pixels::ZERO, content_size.height);
-            self.layout_data.next_scroll_offset = Some(offset);
-        }
+        let Cow::Owned(mut offset) = scroll_offset else {
+            return None;
+        };
+        offset.x = offset.x.clamp(Pixels::ZERO, content_size.width);
+        offset.y = offset.y.clamp(Pixels::ZERO, content_size.height);
+        Some(offset)
     }
 
     /// Moves the caret to `caret_pos`, a UTF-8 byte offset. Clears the selection.

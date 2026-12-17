@@ -7,10 +7,10 @@ use gpui::{
     IntoElement, KeyDownEvent, MotionDurationExt as _, Render, ScrollHandle, SharedString,
     Subscription, Window, div, ease_in_out, prelude::*, px, scrollbar,
 };
-use palette::IntoColor;
 use gpui_elements::editable_text::{
     EditableTextState, StringStorage, TextChanged, text_area, text_input,
 };
+use palette::IntoColor;
 use std::time::Duration;
 
 /// Which keys send what's typed in a [`TextArea`], as [`TextAreaEvent::Submitted`].

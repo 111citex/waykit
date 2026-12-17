@@ -1,8 +1,8 @@
 use super::Surface;
 use crate::theme::ActiveTheme as _;
 use gpui::{
-    App, ClickEvent, ElementId, FontWeight, IntoElement, RenderOnce, SharedString, Window, div,
-    prelude::*, px,
+    App, BoxShadow, ClickEvent, ElementId, FocusHandle, FontWeight, IntoElement, RenderOnce,
+    SharedString, Window, div, prelude::*, px, svg,
 };
 
 /// How much a [`Button`] stands out.
@@ -15,6 +15,9 @@ pub enum ButtonStyle {
     Prominent,
     /// One that destroys something.
     Destructive,
+    /// Its label alone, in the accent color, with no shape around it until it's pressed: for
+    /// toolbars and actions in a line of text.
+    Plain,
 }
 
 /// How big a [`Button`] is.
@@ -61,6 +64,8 @@ type OnClick = Box<dyn Fn(&ClickEvent, &mut Window, &mut App)>;
 pub struct Button {
     id: ElementId,
     label: SharedString,
+    /// An SVG drawn before the label, in the label's color.
+    icon: Option<&'static [u8]>,
     style: ButtonStyle,
     size: ButtonSize,
     surface: Surface,
@@ -75,6 +80,7 @@ impl Button {
         Self {
             id: id.into(),
             label: label.into(),
+            icon: None,
             style: ButtonStyle::default(),
             size: ButtonSize::default(),
             surface: Surface::default(),
@@ -82,6 +88,18 @@ impl Button {
             disabled: false,
             on_click: None,
         }
+    }
+
+    /// A round button showing only `icon`, an SVG drawn in the label's color. Say what it does
+    /// in a tooltip, since it has no words.
+    pub fn icon_only(id: impl Into<ElementId>, icon: &'static [u8]) -> Self {
+        Self::new(id, "").icon(icon)
+    }
+
+    /// Sets an icon to draw before the label: an SVG, drawn in the label's color.
+    pub fn icon(mut self, icon: &'static [u8]) -> Self {
+        self.icon = Some(icon);
+        self
     }
 
     /// Sets how much it stands out.
@@ -134,7 +152,14 @@ impl IntoElement for Button {
 }
 
 impl RenderOnce for Button {
-    fn render(self, _: &mut Window, cx: &mut App) -> impl IntoElement {
+    fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
+        // Tab reaches it, and Space or Enter presses it, unless it's disabled.
+        let focus = window.use_keyed_state(
+            SharedString::from(format!("{:?}-focus", self.id)),
+            cx,
+            |_, cx| cx.focus_handle(),
+        );
+        let focus: FocusHandle = focus.read(cx).clone().tab_stop(!self.disabled);
         let theme = cx.theme();
         let (surface, hover, active, label) = match self.style {
             ButtonStyle::Prominent => (
@@ -155,19 +180,35 @@ impl RenderOnce for Button {
                 theme.destructive_active,
                 theme.on_destructive,
             ),
+            ButtonStyle::Plain => {
+                let mut clear = theme.control;
+                clear.alpha = 0.;
+                (clear, clear, theme.control, theme.accent)
+            }
         };
         let glass = self.style == ButtonStyle::Standard && self.surface == Surface::Glass;
         let surface = if glass { theme.glass } else { surface };
         let (height, padding, text, line) = self.size.metrics();
+        let icon_only = self.label.is_empty() && self.icon.is_some();
+        let mut ring = theme.accent;
+        ring.alpha *= 0.5;
         div()
             .id(self.id)
+            .track_focus(&focus)
+            .focus_visible_style(move |style| {
+                style.shadow(vec![
+                    BoxShadow::new(px(0.), px(0.), ring).spread_radius(px(3.)),
+                ])
+            })
             .flex()
             .flex_none()
             .when(self.full_width, |this| this.w_full())
             .items_center()
             .justify_center()
+            .gap(px(text * 0.4))
             .h(px(height))
-            .px(px(padding))
+            .when(icon_only, |this| this.w(px(height)))
+            .when(!icon_only, |this| this.px(px(padding)))
             .rounded_full()
             .bg(surface)
             .when(glass, |this| this.backdrop_blur(px(20.)))
@@ -180,7 +221,16 @@ impl RenderOnce for Button {
             })
             .text_color(label)
             .text_selectable(false)
-            .child(self.label)
+            .when_some(self.icon, |this, icon| {
+                this.child(
+                    svg()
+                        .data(icon)
+                        .flex_none()
+                        .size(px((text + 3.).round()))
+                        .text_color(label),
+                )
+            })
+            .when(!self.label.is_empty(), |this| this.child(self.label))
             .when(self.disabled, |this| this.opacity(0.4))
             .when(!self.disabled, |this| {
                 this.hover_style(move |style| style.bg(hover))

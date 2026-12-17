@@ -48,11 +48,22 @@ impl MenuItem {
 /// Where a [`Menu`] opens, next to what it's put in.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum MenuPlacement {
-    /// Above, lined up with the right edge.
+    /// Above.
     #[default]
     Above,
-    /// Below, lined up with the right edge.
+    /// Below.
     Below,
+}
+
+/// Which edge of what it's put in a [`Menu`] lines up with, as Apple's do: the edge on the side
+/// with more room, so a menu from a button at the left lines up with its left edge.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum MenuAlign {
+    /// The left edge, for what's at the left.
+    Start,
+    /// The right edge, for what's at the right.
+    #[default]
+    End,
 }
 
 /// How a [`Menu`] looks.
@@ -75,6 +86,7 @@ pub struct Menu {
     title: Option<SharedString>,
     items: Vec<MenuItem>,
     placement: MenuPlacement,
+    align: MenuAlign,
     look: MenuLook,
     surface: Surface,
     opened_at: Option<Instant>,
@@ -89,6 +101,7 @@ impl Menu {
             title: None,
             items: Vec::new(),
             placement: MenuPlacement::default(),
+            align: MenuAlign::default(),
             look: MenuLook::default(),
             surface: Surface::Glass,
             opened_at: None,
@@ -117,6 +130,12 @@ impl Menu {
     /// Where it opens.
     pub fn placement(mut self, placement: MenuPlacement) -> Self {
         self.placement = placement;
+        self
+    }
+
+    /// Which edge it lines up with. The right one unless told otherwise.
+    pub fn align(mut self, align: MenuAlign) -> Self {
+        self.align = align;
         self
     }
 
@@ -197,9 +216,11 @@ impl RenderOnce for Menu {
         }
         let eased = 1. - (1. - shown).powi(3);
         let slide = (1. - eased) * 6.;
-        let (anchor, gap) = match self.placement {
-            MenuPlacement::Above => (Anchor::BottomRight, -(8. + slide)),
-            MenuPlacement::Below => (Anchor::TopRight, 8. + slide),
+        let (anchor, gap) = match (self.placement, self.align) {
+            (MenuPlacement::Above, MenuAlign::End) => (Anchor::BottomRight, -(8. + slide)),
+            (MenuPlacement::Above, MenuAlign::Start) => (Anchor::BottomLeft, -(8. + slide)),
+            (MenuPlacement::Below, MenuAlign::End) => (Anchor::TopRight, 8. + slide),
+            (MenuPlacement::Below, MenuAlign::Start) => (Anchor::TopLeft, 8. + slide),
         };
 
         let on_dismiss = self.on_dismiss.clone();
@@ -275,8 +296,12 @@ impl RenderOnce for Menu {
             }));
 
         let corner = match self.placement {
-            MenuPlacement::Above => div().absolute().top_0().right_0(),
-            MenuPlacement::Below => div().absolute().bottom_0().right_0(),
+            MenuPlacement::Above => div().absolute().top_0(),
+            MenuPlacement::Below => div().absolute().bottom_0(),
+        };
+        let corner = match self.align {
+            MenuAlign::Start => corner.left_0(),
+            MenuAlign::End => corner.right_0(),
         };
         corner.child(
             deferred(

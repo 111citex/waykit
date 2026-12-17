@@ -1,4 +1,6 @@
-use waykit::{App, Context, IntoElement, Render, Window, WindowOptions, application, div, prelude::*};
+use waykit::{
+    App, Context, IntoElement, Render, Window, WindowOptions, application, div, prelude::*,
+};
 
 struct Hello;
 

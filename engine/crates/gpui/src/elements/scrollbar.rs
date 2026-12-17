@@ -1,6 +1,6 @@
 use crate::smooth_scroll::SmoothScroll;
 use crate::{
-    App, AppContext as _, Bounds, DispatchPhase, Element, ElementId, GlobalElementId, Hitbox,
+    App, AppContext as _, Axis, Bounds, DispatchPhase, Element, ElementId, GlobalElementId, Hitbox,
     HitboxBehavior, Hsla, InspectorElementId, IntoElement, LayoutId, ListState, MouseButton,
     MouseDownEvent, MouseMoveEvent, MouseUpEvent, PaintQuad, Pixels, Position, ScrollHandle, Style,
     Window, point, px, relative, size,
@@ -29,17 +29,22 @@ impl From<&ListState> for ScrollbarTarget {
 }
 
 impl ScrollbarTarget {
-    pub(crate) fn max(&self) -> Pixels {
-        match self {
-            Self::Handle(handle) => handle.max_offset().y,
-            Self::List(list) => list.estimated_max(),
+    /// How far it can scroll along `axis`. A list scrolls up and down only.
+    pub(crate) fn max(&self, axis: Axis) -> Pixels {
+        match (self, axis) {
+            (Self::Handle(handle), Axis::Vertical) => handle.max_offset().y,
+            (Self::Handle(handle), Axis::Horizontal) => handle.max_offset().x,
+            (Self::List(list), Axis::Vertical) => list.estimated_max(),
+            (Self::List(_), Axis::Horizontal) => px(0.),
         }
     }
 
-    pub(crate) fn scrolled(&self) -> Pixels {
-        match self {
-            Self::Handle(handle) => -handle.offset().y,
-            Self::List(list) => list.estimated_scrolled(),
+    /// How far it's scrolled along `axis`.
+    pub(crate) fn scrolled(&self, axis: Axis) -> Pixels {
+        match (self, axis) {
+            (Self::Handle(handle), Axis::Vertical) => -handle.offset().y,
+            (Self::Handle(handle), Axis::Horizontal) => -handle.offset().x,
+            (Self::List(list), _) => list.estimated_scrolled(),
         }
     }
 
@@ -50,11 +55,14 @@ impl ScrollbarTarget {
         }
     }
 
-    pub(crate) fn scroll_to(&self, scrolled: Pixels) {
+    pub(crate) fn scroll_to(&self, scrolled: Pixels, axis: Axis) {
         match self {
             Self::Handle(handle) => {
                 let mut offset = handle.offset();
-                offset.y = -scrolled;
+                match axis {
+                    Axis::Vertical => offset.y = -scrolled,
+                    Axis::Horizontal => offset.x = -scrolled,
+                }
                 handle.set_offset(offset);
             }
             Self::List(list) => list.scroll_to_estimated(scrolled),
@@ -75,9 +83,10 @@ impl ScrollbarTarget {
     }
 }
 
-/// A vertical scroll bar for the area that `target` tracks: a [`ScrollHandle`] or [`ListState`].
+/// A scroll bar for the area that `target` tracks: a [`ScrollHandle`] or [`ListState`]. It's
+/// vertical, along the right edge, unless made [`Scrollbar::horizontal`].
 ///
-/// Make it a later sibling of that area, in a relatively positioned parent of the same height.
+/// Make it a later sibling of that area, in a relatively positioned parent of the same size.
 /// With `smooth_scroll` on the area, the thumb glides along wherever the content does.
 pub fn scrollbar(id: impl Into<ElementId>, target: impl Into<ScrollbarTarget>) -> Scrollbar {
     Scrollbar {
@@ -85,6 +94,7 @@ pub fn scrollbar(id: impl Into<ElementId>, target: impl Into<ScrollbarTarget>) -
         target: target.into(),
         color: gpui_white(0.35),
         active_color: gpui_white(0.6),
+        axis: Axis::Vertical,
     }
 }
 
@@ -100,9 +110,16 @@ pub struct Scrollbar {
     target: ScrollbarTarget,
     color: Hsla,
     active_color: Hsla,
+    axis: Axis,
 }
 
 impl Scrollbar {
+    /// Makes it a sideways scroll bar, along the bottom edge, for an area that scrolls sideways.
+    pub fn horizontal(mut self) -> Self {
+        self.axis = Axis::Horizontal;
+        self
+    }
+
     /// Sets the thumb's color, and its color under the pointer and while dragged.
     pub fn colors(
         mut self,
@@ -190,9 +207,18 @@ impl Element for Scrollbar {
             position: Position::Absolute,
             ..Style::default()
         };
-        style.inset.top = px(0.).into();
-        style.inset.right = px(0.).into();
-        style.size = size(WIDTH.into(), relative(1.).into());
+        match self.axis {
+            Axis::Vertical => {
+                style.inset.top = px(0.).into();
+                style.inset.right = px(0.).into();
+                style.size = size(WIDTH.into(), relative(1.).into());
+            }
+            Axis::Horizontal => {
+                style.inset.left = px(0.).into();
+                style.inset.bottom = px(0.).into();
+                style.size = size(relative(1.).into(), WIDTH.into());
+            }
+        }
         (window.request_layout(style, [], cx), ())
     }
 
@@ -219,8 +245,18 @@ impl Element for Scrollbar {
         _: &mut App,
     ) {
         let target = self.target.clone();
-        let max = target.max();
-        let Some(thumb) = Thumb::new(bounds.size.height, target.scrolled(), max) else {
+        let axis = self.axis;
+        let max = target.max(axis);
+        // Positions along the bar, from its start.
+        let (start, track) = match axis {
+            Axis::Vertical => (bounds.top(), bounds.size.height),
+            Axis::Horizontal => (bounds.left(), bounds.size.width),
+        };
+        let along = move |position: crate::Point<Pixels>| match axis {
+            Axis::Vertical => position.y - start,
+            Axis::Horizontal => position.x - start,
+        };
+        let Some(thumb) = Thumb::new(track, target.scrolled(axis), max) else {
             return;
         };
         let Some(id) = id else {
@@ -240,9 +276,18 @@ impl Element for Scrollbar {
         let width = if active { px(8.) } else { px(6.) };
         let layer = target.smooth_scroll().map(|smooth| smooth.layer);
         window.paint_scroll_link(layer, thumb.ratio, |window| {
-            let origin = point(bounds.right() - INSET - width, bounds.top() + thumb.top);
+            let thumb_bounds = match axis {
+                Axis::Vertical => Bounds::new(
+                    point(bounds.right() - INSET - width, start + thumb.top),
+                    size(width, thumb.height),
+                ),
+                Axis::Horizontal => Bounds::new(
+                    point(start + thumb.top, bounds.bottom() - INSET - width),
+                    size(thumb.height, width),
+                ),
+            };
             window.paint_quad(
-                PaintQuad::new(Bounds::new(origin, size(width, thumb.height)))
+                PaintQuad::new(thumb_bounds)
                     .background(color)
                     .corner_radii(width / 2.),
             );
@@ -255,7 +300,7 @@ impl Element for Scrollbar {
                 if let Some(smooth) = target.smooth_scroll() {
                     smooth.stop(window.scale_factor());
                 }
-                target.scroll_to(thumb.scrolled(top, max));
+                target.scroll_to(thumb.scrolled(top, max), axis);
                 cx.notify(view);
             }
         };
@@ -269,7 +314,7 @@ impl Element for Scrollbar {
                 {
                     return;
                 }
-                let at = event.position.y - bounds.top();
+                let at = along(event.position);
                 target.drag_started();
                 if at >= thumb.top && at < thumb.top + thumb.height {
                     state.held.set(Some(at - thumb.top));
@@ -291,7 +336,7 @@ impl Element for Scrollbar {
                 }
                 if let Some(held) = state.held.get() {
                     if event.pressed_button == Some(MouseButton::Left) {
-                        scroll_to(event.position.y - bounds.top() - held, window, cx);
+                        scroll_to(along(event.position) - held, window, cx);
                         cx.stop_propagation();
                         return;
                     }

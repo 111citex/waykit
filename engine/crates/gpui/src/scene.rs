@@ -2077,6 +2077,44 @@ mod tests {
     }
 
     #[test]
+    fn a_sideways_layer_moves_sideways() {
+        let wide = |left: f32, width: f32| {
+            Bounds::new(
+                Point::new(scaled(left), scaled(0.)),
+                Size::new(scaled(width), scaled(20.)),
+            )
+        };
+        let (clip, painted) = (wide(100., 100.), wide(40., 220.));
+        let mut scene = Scene::default();
+        scene.begin_scroll_layer(ScrollLayerStart {
+            id: ScrollLayerId::new(),
+            view: EntityId::from(1),
+            clip: ContentMask {
+                bounds: clip,
+                ..Default::default()
+            },
+            painted,
+            live: None,
+            axis: Axis::Horizontal,
+        });
+        scene.insert_primitive(Quad {
+            bounds: wide(150., 20.),
+            content_mask: ContentMask {
+                bounds: painted,
+                ..Default::default()
+            },
+            ..quad()
+        });
+        scene.end_scroll_layer();
+        scene.finish();
+        scene.scroll_layers[0].live_offset = scaled(-30.);
+        scene.compose_scroll_layers();
+        let moved = scene.quads[0].bounds;
+        assert_eq!((moved.left(), moved.top()), (scaled(120.), scaled(0.)));
+        assert_eq!(scene.quads[0].content_mask.bounds, clip);
+    }
+
+    #[test]
     fn glass_after_a_layer_stays_above_it() {
         let mut scene = rows_in_layer(0.);
         scene.compose_scroll_layers();

@@ -1087,6 +1087,60 @@ mod tests {
         (state, clicked, cx)
     }
 
+    /// A row that scrolls sideways only, with a scroll bar along its bottom.
+    struct Row {
+        handle: ScrollHandle,
+    }
+
+    impl Render for Row {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            div()
+                .relative()
+                .w(px(300.))
+                .h(px(60.))
+                .child(
+                    div()
+                        .id("row")
+                        .size_full()
+                        .overflow_x_scroll()
+                        .track_scroll(&self.handle)
+                        .smooth_scroll()
+                        .flex()
+                        .children((0..20).map(|_| div().flex_none().w(px(100.)).h(px(60.)))),
+                )
+                .child(gpui::scrollbar("bar", &self.handle).horizontal())
+        }
+    }
+
+    #[gpui::test]
+    fn a_wheel_glides_a_row_that_scrolls_sideways(cx: &mut TestAppContext) {
+        let handle = ScrollHandle::new();
+        let shared = handle.clone();
+        let (_, cx) = cx.add_window_view(move |_, _| Row { handle: shared });
+        cx.run_until_parked();
+        cx.simulate_mouse_move(point(px(50.), px(30.)), None, Default::default());
+        cx.simulate_event(ScrollWheelEvent {
+            position: point(px(50.), px(30.)),
+            delta: ScrollDelta::Lines(point(0., -3.)),
+            ..Default::default()
+        });
+        let started = -handle.offset().x;
+        glide(cx);
+        let ended = -handle.offset().x;
+        assert_eq!(
+            handle.offset().y,
+            px(0.),
+            "a sideways row doesn't scroll up or down"
+        );
+        assert!(started < ended, "it glides: from {started:?} to {ended:?}");
+        assert!(
+            (f32::from(ended) - 3. * f32::from(PIXELS_PER_LINE)).abs() < 1.,
+            "three notches: {ended:?}"
+        );
+        let max = handle.max_offset().x;
+        assert_eq!(max, px(1700.));
+    }
+
     fn wheel(cx: &mut VisualTestContext, lines: f32) {
         cx.simulate_event(ScrollWheelEvent {
             position: point(px(50.), px(100.)),
@@ -1123,13 +1177,13 @@ mod tests {
         let all: f32 = (0..12).map(row_height).sum();
         target.drag_started();
         // Some rows are still unmeasured, so this is close rather than exact.
-        assert!((f32::from(target.max()) - (all - 200.)).abs() < 30.);
-        target.scroll_to(px(90.));
+        assert!((f32::from(target.max(gpui::Axis::Vertical)) - (all - 200.)).abs() < 30.);
+        target.scroll_to(px(90.), gpui::Axis::Vertical);
         cx.update(|window, _| window.refresh());
         cx.run_until_parked();
         assert!((list_top(&state) - 90.).abs() < 0.1);
-        assert!((f32::from(target.scrolled()) - 90.).abs() < 0.1);
-        target.scroll_to(px(1e6));
+        assert!((f32::from(target.scrolled(gpui::Axis::Vertical)) - 90.).abs() < 0.1);
+        target.scroll_to(px(1e6), gpui::Axis::Vertical);
         target.drag_ended();
         cx.update(|window, _| window.refresh());
         cx.run_until_parked();
@@ -1141,16 +1195,16 @@ mod tests {
         let (state, _, cx) = uneven(cx, 2000, gpui::ListAlignment::Top, false);
         let target = gpui::ScrollbarTarget::from(&state);
         target.drag_started();
-        let max = target.max();
+        let max = target.max(gpui::Axis::Vertical);
         assert!(max > px(60_000.), "{max:?}");
-        target.scroll_to(max / 2.);
+        target.scroll_to(max / 2., gpui::Axis::Vertical);
         cx.update(|window, _| window.refresh());
         cx.run_until_parked();
         let row = state.logical_scroll_top().item_ix;
         assert!((950..1050).contains(&row), "{row}");
-        let part = target.scrolled() / target.max();
+        let part = target.scrolled(gpui::Axis::Vertical) / target.max(gpui::Axis::Vertical);
         assert!((part - 0.5).abs() < 0.02, "{part}");
-        target.scroll_to(target.max());
+        target.scroll_to(target.max(gpui::Axis::Vertical), gpui::Axis::Vertical);
         target.drag_ended();
         cx.update(|window, _| window.refresh());
         cx.run_until_parked();

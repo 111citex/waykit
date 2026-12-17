@@ -1663,6 +1663,9 @@ pub struct Window {
     pub(crate) activation_observers: SubscriberSet<(), AnyObserver>,
     pub(crate) focus: Option<FocusId>,
     focus_enabled: bool,
+    /// The slot, in the drawn frame's input handlers, of the one the platform was given, so it
+    /// goes back where it came from: copied drawing finds it by its place.
+    given_input_handler: Option<usize>,
     /// Incremented every time focus moves. Used to invalidate a
     /// pending keyboard activation state when focus changes.
     pub(crate) focus_generation: u64,
@@ -2475,6 +2478,7 @@ impl Window {
             activation_observers: SubscriberSet::new(),
             focus: None,
             focus_enabled: true,
+            given_input_handler: None,
             focus_generation: 0,
             pending_input: None,
             pending_modifier: ModifierState::default(),
@@ -3920,18 +3924,24 @@ impl Window {
         // Place it back into a None slot (left by a previous .take()) so that
         // cached paint_range indices in reuse_paint find the handler at the
         // expected position.
+        let given = self.given_input_handler.take();
         if let Some(input_handler) = self.platform_window.take_input_handler() {
-            if let Some(slot) = self
-                .rendered_frame
-                .input_handlers
-                .iter_mut()
-                .rev()
-                .find(|h| h.is_none())
-            {
-                *slot = Some(input_handler);
-            } else {
-                self.rendered_frame.input_handlers.push(Some(input_handler));
+            let handlers = &mut self.rendered_frame.input_handlers;
+            match given.filter(|&at| handlers.get(at).is_some_and(Option::is_none)) {
+                Some(at) => handlers[at] = Some(input_handler),
+                None => {
+                    if let Some(slot) = handlers.iter_mut().rev().find(|h| h.is_none()) {
+                        *slot = Some(input_handler);
+                    } else {
+                        handlers.push(Some(input_handler));
+                    }
+                }
             }
+        } else if given.is_some() {
+            // The platform kept the handler, as while it's in the middle of handing it text,
+            // so its slot is empty: copied drawing would lose it. Build everything again
+            // instead, which hands it a new one.
+            self.refreshing = true;
         }
         if !cx.mode.skip_drawing() {
             self.draw_roots(cx);
@@ -3959,13 +3969,15 @@ impl Window {
         // paint_range indices remain valid for reuse_paint on the next frame.
         // Search backwards to find the last Some entry, since reuse_paint may
         // have copied None slots from the previous frame. (Fixes #50456)
-        let focused_text_input_active = if let Some(mut input_handler) = self
+        let focused_text_input_active = if let Some((at, mut input_handler)) = self
             .next_frame
             .input_handlers
             .iter_mut()
+            .enumerate()
             .rev()
-            .find_map(|h| h.take())
+            .find_map(|(at, h)| Some((at, h.take()?)))
         {
+            self.given_input_handler = Some(at);
             let accepts_text_input = input_handler.accepts_text_input(self, cx);
             self.platform_window.set_input_handler(input_handler);
             accepts_text_input

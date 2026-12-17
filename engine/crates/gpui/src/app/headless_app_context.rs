@@ -331,6 +331,36 @@ impl HeadlessAppContext {
         })
     }
 
+    /// Takes the input handler `window` gave the platform, as a platform does while it's
+    /// handing it text. Give it back with [`HeadlessAppContext::give_back_input_handler`].
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if `window` has been closed.
+    pub fn take_input_handler(
+        &mut self,
+        window: AnyWindowHandle,
+    ) -> Result<Option<crate::PlatformInputHandler>> {
+        self.update_window(window, |_, window, _| {
+            window.platform_window.take_input_handler()
+        })
+    }
+
+    /// Gives `window`'s platform an input handler, as a platform does when it's done with one.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if `window` has been closed.
+    pub fn give_back_input_handler(
+        &mut self,
+        window: AnyWindowHandle,
+        handler: crate::PlatformInputHandler,
+    ) -> Result<()> {
+        self.update_window(window, |_, window, _| {
+            window.platform_window.set_input_handler(handler)
+        })
+    }
+
     /// Renders `window`'s last painted frame to an image.
     ///
     /// # Errors

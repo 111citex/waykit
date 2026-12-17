@@ -1382,6 +1382,48 @@ mod tests {
         }
     }
 
+    /// A platform may hold a text box's input handler while it hands it text. A frame drawn
+    /// then still gives the platform a handler, and the one held goes back where it came from
+    /// once the platform is done with it.
+    ///
+    /// A focused text box draws itself again every frame for now, which registers a new
+    /// handler, so this passes without the window's guard too. It's here for when a focused
+    /// text box's drawing gets copied: then the guard is what keeps the handler.
+    #[test]
+    fn a_held_input_handler_is_not_lost_by_copied_drawing() {
+        let mut cx = HeadlessAppContext::new(Arc::new(TestTextSystem::new()));
+        let (page, inputs) = open_edit_page(&mut cx);
+        Edit::Focus { panel: 1 }.apply(page, &inputs, &mut cx);
+        cx.run_until_parked();
+        let held = cx
+            .take_input_handler(page.into())
+            .unwrap()
+            .expect("the focused text box gives the platform a handler");
+
+        // Only the line above the panels changes, so the text box's drawing is copied.
+        Edit::Note.apply(page, &inputs, &mut cx);
+        cx.run_until_parked();
+        let new = cx.take_input_handler(page.into()).unwrap();
+        assert!(
+            new.is_some(),
+            "a frame drawn while the platform held the handler gave it none"
+        );
+
+        // The platform is done with the one it held, and puts it back over the new one.
+        cx.give_back_input_handler(page.into(), held).unwrap();
+        for _ in 0..3 {
+            Edit::Note.apply(page, &inputs, &mut cx);
+            cx.run_until_parked();
+            let handler = cx.take_input_handler(page.into()).unwrap();
+            assert!(
+                handler.is_some(),
+                "the handler went missing after it came back"
+            );
+            cx.give_back_input_handler(page.into(), handler.unwrap())
+                .unwrap();
+        }
+    }
+
     struct BidiInputFixture {
         input: Entity<EditableTextState>,
         window: WindowHandle<BidiInputView>,

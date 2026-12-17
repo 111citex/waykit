@@ -57,6 +57,7 @@ default, and fit in with the rest of the desktop. It is built on
 | Components | Buttons, with icons, in four styles and five sizes, reached with Tab | Working |
 | | Text areas and one-line fields, growing with their text, sending with Enter or Ctrl + Enter | Working |
 | | Switches, checkboxes, radio buttons and segmented controls | Working |
+| | Progress bars, filling or moving, and spinners | Working |
 | | Drag label | Working |
 | | Menus, glass or solid, lined up with either edge of their button | Working |
 | | Sliders, with tick marks they can stop on | Working |

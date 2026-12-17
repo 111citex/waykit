@@ -14,6 +14,7 @@ use crate::{
     ScaledPixels, Size, Task, TestDispatcher, TestPlatform, TextSystem, Window, WindowBounds,
     WindowHandle, WindowOptions,
     app::{GpuiBorrow, GpuiMode},
+    scene::DrawOrder,
 };
 use anyhow::Result;
 use image::RgbaImage;
@@ -277,6 +278,55 @@ impl HeadlessAppContext {
                 .iter()
                 .filter(|underline| underline.color == color)
                 .map(|underline| underline.bounds)
+                .collect()
+        })
+    }
+
+    /// Describes `window`'s last painted frame, for tests to compare frames: its quads, glyphs
+    /// and underlines in the order they're painted, then its hitboxes.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if `window` has been closed.
+    pub fn painted(&mut self, window: AnyWindowHandle) -> Result<Vec<String>> {
+        self.update_window(window, |_, window, _| {
+            let scene = &window.rendered_frame.scene;
+            let mut painted: Vec<(DrawOrder, String)> = Vec::new();
+            painted.extend(scene.quads.iter().map(|quad| {
+                (
+                    quad.order,
+                    format!(
+                        "quad {:?} {:?} {:?}",
+                        quad.bounds, quad.content_mask.bounds, quad.background
+                    ),
+                )
+            }));
+            painted.extend(scene.monochrome_sprites.iter().map(|sprite| {
+                (
+                    sprite.order,
+                    format!(
+                        "glyph {:?} {:?} {:?}",
+                        sprite.bounds, sprite.content_mask.bounds, sprite.color
+                    ),
+                )
+            }));
+            painted.extend(scene.underlines.iter().map(|underline| {
+                (
+                    underline.order,
+                    format!("underline {:?} {:?}", underline.bounds, underline.color),
+                )
+            }));
+            painted.sort_by_key(|(order, _)| *order);
+            painted
+                .into_iter()
+                .map(|(_, painted)| painted)
+                .chain(
+                    window
+                        .rendered_frame
+                        .hitboxes
+                        .iter()
+                        .map(|hitbox| format!("hitbox {:?}", hitbox.bounds)),
+                )
                 .collect()
         })
     }

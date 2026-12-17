@@ -221,6 +221,21 @@ impl Window {
         }
     }
 
+    /// The element states used since `start`, as [`Self::accessed_element_states_len`] gave it.
+    pub(crate) fn accessed_element_states_since(
+        &self,
+        start: usize,
+    ) -> Rc<[(GlobalElementId, TypeId)]> {
+        self.next_frame.accessed_element_states[start..].into()
+    }
+
+    /// Counts `states` as used this frame, so they're kept for the next.
+    pub(crate) fn keep_element_states(&mut self, states: &[(GlobalElementId, TypeId)]) {
+        self.next_frame
+            .accessed_element_states
+            .extend(states.iter().cloned());
+    }
+
     /// Closes the copied dispatch nodes open down to last frame's `node`, and returns where it
     /// was copied to, if it's open.
     pub(crate) fn open_copy_down_to(

@@ -452,7 +452,12 @@ pub(crate) struct ViewElementState {
     nested: Rc<[GlobalElementId]>,
     /// How to build it again on its own, where it was drawn. `None` when it can't be.
     rebuild: Option<Rebuild>,
+    /// The element states used while its layout was requested, by it and the views in it. Its
+    /// prepaint copied from last frame doesn't hold them, so they're kept while it isn't built.
+    layout_states: Rc<[ElementStateKey]>,
 }
+
+type ElementStateKey = (GlobalElementId, TypeId);
 
 /// What it takes to build a view again on its own, where it was drawn last frame.
 #[derive(Clone)]
@@ -834,6 +839,8 @@ pub struct ViewElementRequestLayoutState {
     splice: Option<Splice>,
     /// The view, built already for a splice that didn't happen.
     prebuilt: Option<Box<Prebuilt>>,
+    /// The element states rendering it and asking for its layout used.
+    layout_states: Option<Rc<[ElementStateKey]>>,
 }
 
 /// The state that a [`ViewElement`] passes from `prepaint` to `paint`.
@@ -940,15 +947,18 @@ impl<V: View> Element for ViewElement<V> {
                     },
                 );
                 let unchanged = with_view_state(global_id.unwrap(), window, |state, window| {
+                    let state = state.as_ref()?;
                     state
-                        .as_ref()
-                        .is_some_and(|state| state.unchanged(entity_id, window, cx))
+                        .unchanged(entity_id, window, cx)
+                        .then(|| state.layout_states.clone())
                 });
 
-                if !known || !unchanged {
+                if !known || unchanged.is_none() {
                     let recording = begin_reads(window, cx);
+                    let states = window.accessed_element_states_len();
                     let mut element = render_view(self.view.take().unwrap(), window, cx);
                     let detached_layout_id = element.request_layout(window, cx);
+                    let layout_states = window.accessed_element_states_since(states);
                     let reads = end_reads(recording, window, cx);
                     window.set_layout_logical_children(
                         layout_id,
@@ -962,12 +972,16 @@ impl<V: View> Element for ViewElement<V> {
                             detached_layout_id: Some(detached_layout_id),
                             reads: Some(reads),
                             layout_entry,
+                            layout_states: Some(layout_states),
                             ..Default::default()
                         },
                     );
                 }
 
                 window.set_layout_auto_direction_hint(layout_id, contribution);
+                if let Some(states) = unchanged {
+                    window.keep_element_states(&states);
+                }
 
                 return (
                     layout_id,
@@ -989,26 +1003,33 @@ impl<V: View> Element for ViewElement<V> {
                     .is_some_and(|view| view.depends_only_on_reads())
             {
                 enum Plan {
-                    Keep(LayoutId),
-                    Splice(LayoutId, Rc<[GlobalElementId]>, Range<PrepaintStateIndex>),
+                    Keep(LayoutId, Rc<[ElementStateKey]>),
+                    Splice(
+                        LayoutId,
+                        Rc<[GlobalElementId]>,
+                        Range<PrepaintStateIndex>,
+                        Rc<[ElementStateKey]>,
+                    ),
                 }
                 let plan = with_view_state(global_id.unwrap(), window, |state, window| {
                     let state = state.as_ref()?;
                     let root = state.layout_root?;
                     if state.unchanged(entity_id, window, cx) {
-                        Some(Plan::Keep(root))
+                        Some(Plan::Keep(root, state.layout_states.clone()))
                     } else if state.spliceable(entity_id, window, cx) && state.rebuild.is_some() {
                         Some(Plan::Splice(
                             root,
                             state.nested.clone(),
                             state.prepaint_range.clone(),
+                            state.layout_states.clone(),
                         ))
                     } else {
                         None
                     }
                 });
                 match plan {
-                    Some(Plan::Keep(root)) if window.keep_layout_subtree(root) => {
+                    Some(Plan::Keep(root, states)) if window.keep_layout_subtree(root) => {
+                        window.keep_element_states(&states);
                         return (
                             root,
                             ViewElementRequestLayoutState {
@@ -1018,11 +1039,14 @@ impl<V: View> Element for ViewElement<V> {
                             },
                         );
                     }
-                    Some(Plan::Splice(root, nested, range)) if window.keep_layout_subtree(root) => {
+                    Some(Plan::Splice(root, nested, range, states))
+                        if window.keep_layout_subtree(root) =>
+                    {
                         let recording = begin_reads(window, cx);
                         let splice = splice_layout(&nested, &range, window, cx);
                         let reads = end_reads(recording, window, cx);
                         if let Some(splice) = splice {
+                            window.keep_element_states(&states);
                             return (
                                 root,
                                 ViewElementRequestLayoutState {
@@ -1040,8 +1064,10 @@ impl<V: View> Element for ViewElement<V> {
                 }
 
                 let recording = begin_reads(window, cx);
+                let states = window.accessed_element_states_len();
                 let mut element = render_view(self.view.take().unwrap(), window, cx);
                 let layout_id = element.request_layout(window, cx);
+                let layout_states = window.accessed_element_states_since(states);
                 let reads = end_reads(recording, window, cx);
                 return (
                     layout_id,
@@ -1050,6 +1076,7 @@ impl<V: View> Element for ViewElement<V> {
                         reads: Some(reads),
                         layout_id: Some(layout_id),
                         layout_entry,
+                        layout_states: Some(layout_states),
                         ..Default::default()
                     },
                 );
@@ -1282,6 +1309,7 @@ impl<V: View> Element for ViewElement<V> {
                     layout_root: if cached { None } else { layout_root },
                     nested,
                     rebuild,
+                    layout_states: request_layout.layout_states.take().unwrap_or_default(),
                 });
                 ViewElementPrepaintState {
                     element: Some(element),

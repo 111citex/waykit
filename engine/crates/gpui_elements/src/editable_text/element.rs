@@ -1162,6 +1162,226 @@ mod tests {
         }
     }
 
+    /// A panel holding a text box, a view of its own.
+    struct EditPanel {
+        input: Entity<EditableTextState>,
+        index: usize,
+        wide: bool,
+    }
+
+    impl Render for EditPanel {
+        fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+            div()
+                .p(px(8.))
+                .w(px(if self.wide { 230. } else { 170. }))
+                .bg(hsla(0.1 * self.index as f32, 0.4, 0.3, 1.0))
+                .child(
+                    text_area("edit")
+                        .state(self.input.downgrade())
+                        .w_full()
+                        .max_h(px(80.))
+                        .overflow_y_scroll()
+                        .text_size(px(15.))
+                        .line_height(px(20.))
+                        .text_color(TEXT_COLOR)
+                        .caret_color(CARET_COLOR)
+                        .selection_color(SELECTION_COLOR)
+                        .marked_color(MARKED_COLOR)
+                        .caret_blink_interval_500ms(),
+                )
+        }
+    }
+
+    /// The window's view: a line of its own, and the panels.
+    struct EditPage {
+        panels: Vec<Entity<EditPanel>>,
+        note: String,
+    }
+
+    impl Render for EditPage {
+        fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+            div()
+                .flex()
+                .flex_wrap()
+                .gap(px(8.))
+                .child(
+                    div()
+                        .w_full()
+                        .h(px(20.))
+                        .bg(CONTAINER_COLOR)
+                        .child(self.note.clone()),
+                )
+                .children(self.panels.iter().cloned())
+        }
+    }
+
+    /// One random edit, made the same way in both windows.
+    #[derive(Clone, Debug)]
+    enum Edit {
+        Type { panel: usize, text: &'static str },
+        MoveCaret { panel: usize, fraction: f32 },
+        Compose { panel: usize },
+        FinishComposing { panel: usize },
+        Focus { panel: usize },
+        Blur,
+        Blink,
+        Width { panel: usize },
+        Note,
+    }
+
+    impl Edit {
+        fn random(rng: &mut rand::rngs::StdRng) -> Self {
+            use rand::Rng as _;
+            let panel = rng.random_range(0..4);
+            match rng.random_range(0..9) {
+                0 | 1 => Edit::Type {
+                    panel,
+                    text: ["a", "word ", "longer words that wrap ", "\n", "שלום "]
+                        [rng.random_range(0..5)],
+                },
+                2 => Edit::MoveCaret {
+                    panel,
+                    fraction: rng.random_range(0.0..1.0),
+                },
+                3 => Edit::Compose { panel },
+                4 => Edit::FinishComposing { panel },
+                5 => Edit::Focus { panel },
+                6 => Edit::Blur,
+                7 => Edit::Blink,
+                _ => match rng.random_range(0..2) {
+                    0 => Edit::Width { panel },
+                    _ => Edit::Note,
+                },
+            }
+        }
+
+        fn apply(
+            &self,
+            window: WindowHandle<EditPage>,
+            inputs: &[Entity<EditableTextState>],
+            cx: &mut HeadlessAppContext,
+        ) {
+            if let Edit::Blink = self {
+                return;
+            }
+            cx.update_window(window.into(), |page, window, cx| {
+                let page = page.downcast::<EditPage>().unwrap();
+                match *self {
+                    Edit::Type { panel, text } => inputs[panel].update(cx, |state, cx| {
+                        state.replace_text_in_range(None, text, window, cx)
+                    }),
+                    Edit::MoveCaret { panel, fraction } => inputs[panel].update(cx, |state, cx| {
+                        let text = state.as_str();
+                        let mut at = (text.len() as f32 * fraction) as usize;
+                        while !text.is_char_boundary(at) {
+                            at -= 1;
+                        }
+                        state.move_to(at, cx)
+                    }),
+                    Edit::Compose { panel } => inputs[panel].update(cx, |state, cx| {
+                        state.replace_and_mark_text_in_range(None, "かな", Some(0..2), window, cx)
+                    }),
+                    Edit::FinishComposing { panel } => {
+                        inputs[panel].update(cx, |state, cx| state.unmark_text(window, cx))
+                    }
+                    Edit::Focus { panel } => {
+                        let focus = inputs[panel].read(cx).focus_handle(cx);
+                        window.focus(&focus, cx)
+                    }
+                    Edit::Blur => window.blur(cx),
+                    Edit::Width { panel } => page.update(cx, |page, cx| {
+                        page.panels[panel].update(cx, |panel, cx| {
+                            panel.wide = !panel.wide;
+                            cx.notify();
+                        })
+                    }),
+                    Edit::Note => page.update(cx, |page, cx| {
+                        page.note.push('x');
+                        cx.notify();
+                    }),
+                    Edit::Blink => {}
+                }
+            })
+            .unwrap();
+        }
+    }
+
+    fn open_edit_page(
+        cx: &mut HeadlessAppContext,
+    ) -> (WindowHandle<EditPage>, Vec<Entity<EditableTextState>>) {
+        let inputs: Vec<_> = (0..4)
+            .map(|index| {
+                let text = ["", "some text", "a longer text that wraps in the box", "x"][index];
+                cx.update(|cx| cx.new(|cx| EditableTextState::new(StringStorage::from(text), cx)))
+            })
+            .collect();
+        let window = cx
+            .open_window(size(px(500.), px(300.)), |_, cx| {
+                let panels = inputs
+                    .iter()
+                    .enumerate()
+                    .map(|(index, input)| {
+                        cx.new(|_| EditPanel {
+                            input: input.clone(),
+                            index,
+                            wide: index % 2 == 0,
+                        })
+                    })
+                    .collect();
+                cx.new(|_| EditPage {
+                    panels,
+                    note: "note".into(),
+                })
+            })
+            .unwrap();
+        cx.run_until_parked();
+        (window, inputs)
+    }
+
+    /// Editing text draws, in a window drawing views from the last frame, what it draws in a
+    /// window drawing every view from scratch.
+    #[test]
+    fn editing_draws_what_drawing_from_scratch_draws() {
+        use rand::SeedableRng as _;
+        let system = ParleyTextSystem::new(SwashGlyphRasterizer::default())
+            .with_fallback_families(["IBM Plex Sans", "Noto Sans Hebrew"]);
+        system
+            .add_fonts(vec![
+                Cow::Borrowed(*gpui_fonts::IBM_PLEX),
+                Cow::Borrowed(*gpui_fonts::NOTO_HEBREW),
+            ])
+            .unwrap();
+        let mut cx = HeadlessAppContext::new(Arc::new(system));
+        for seed in 0..6 {
+            let mut rng = rand::rngs::StdRng::seed_from_u64(seed);
+            let (reusing, reusing_inputs) = open_edit_page(&mut cx);
+            let (fresh, fresh_inputs) = open_edit_page(&mut cx);
+            for step in 0..60 {
+                let edit = Edit::random(&mut rng);
+                edit.apply(reusing, &reusing_inputs, &mut cx);
+                edit.apply(fresh, &fresh_inputs, &mut cx);
+                if let Edit::Blink = edit {
+                    cx.advance_clock(Duration::from_millis(530));
+                }
+                cx.update_window(fresh.into(), |_, window, _| window.refresh())
+                    .unwrap();
+                cx.run_until_parked();
+                let reused = cx.painted(reusing.into()).unwrap();
+                let from_scratch = cx.painted(fresh.into()).unwrap();
+                if reused != from_scratch {
+                    let first = reused.iter().zip(&from_scratch).position(|(a, b)| a != b);
+                    panic!(
+                        "seed {seed} step {step}, after {edit:?}: {} vs {} painted, first differing {first:?}: {:?} vs {:?}",
+                        reused.len(),
+                        from_scratch.len(),
+                        first.map(|i| &reused[i]),
+                        first.map(|i| &from_scratch[i]),
+                    );
+                }
+            }
+        }
+    }
+
     struct BidiInputFixture {
         input: Entity<EditableTextState>,
         window: WindowHandle<BidiInputView>,

@@ -2593,6 +2593,7 @@ dependencies = [
  "gpui_ce_platform",
  "gpui_ce_render",
  "palette",
+ "rand",
  "smallvec",
  "unicode-segmentation",
 ]

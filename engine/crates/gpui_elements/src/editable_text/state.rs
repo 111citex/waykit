@@ -1054,8 +1054,11 @@ impl EntityInputHandler for EditableTextState {
             .map(|range| self.storage.utf_range_8to16(range))
     }
 
-    fn unmark_text(&mut self, _window: &mut Window, _cx: &mut Context<Self>) {
-        self.marked_range = None;
+    fn unmark_text(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
+        // The composed text's underline goes: drawn again.
+        if self.marked_range.take().is_some() {
+            cx.notify();
+        }
     }
 
     fn replace_text_in_range(

@@ -25,7 +25,9 @@ test-support = ["gpui/test-support"]
 [dependencies]
 gpui = { path = "engine/crates/gpui", package = "gpui-ce" }
 gpui_platform = { path = "engine/crates/gpui_platform", package = "gpui_ce_platform", features = ["wayland"] }
+gpui_elements = { path = "engine/crates/gpui_elements", package = "gpui_ce_elements" }
 flate2 = "1"
+palette = "0.7"
 alhazen-core = { version = "0.7.3", optional = true }
 ashpd = { version = "0.14", default-features = false, features = ["async-io", "global_shortcuts"], optional = true }
 futures = { version = "0.3", optional = true }

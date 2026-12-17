@@ -2319,6 +2319,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "gpui_ce_elements"
+version = "0.4.0"
+dependencies = [
+ "derive_setters",
+ "gpui-ce",
+ "palette",
+ "smallvec",
+ "unicode-segmentation",
+]
+
+[[package]]
 name = "gpui_ce_linux"
 version = "0.4.0"
 dependencies = [
@@ -6707,7 +6718,9 @@ dependencies = [
  "flate2",
  "futures",
  "gpui-ce",
+ "gpui_ce_elements",
  "gpui_ce_platform",
+ "palette",
  "tempfile",
 ]
 

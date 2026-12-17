@@ -7,6 +7,7 @@ mod menu;
 mod slider;
 mod stepper;
 mod surface;
+mod text_area;
 mod toast;
 
 pub use alert::{Alert, AlertButton, AlertRole};
@@ -16,4 +17,5 @@ pub use menu::{Menu, MenuItem, MenuLook, MenuPlacement};
 pub use slider::{Slider, SliderSize};
 pub use stepper::{Stepper, StepperLook};
 pub use surface::Surface;
+pub use text_area::{Submit, TextArea, TextAreaEvent};
 pub use toast::{ShowToast, Toast, ToastKind, ToastLayer, ToastPlacement, toasts};

@@ -54,12 +54,25 @@ impl Application {
     pub fn run(self, on_start: impl 'static + FnOnce(&mut App)) -> gpui::ApplicationHandle {
         let inspector = self.inspector;
         self.inner.run(move |cx| {
+            bind_text_keys(cx);
             if let Some(keys) = inspector {
                 inspector::install(keys, cx);
             }
             on_start(cx);
         })
     }
+}
+
+/// The keys that edit text, in every text box: the engine's, and Shift + Enter for a new line
+/// where Enter sends.
+fn bind_text_keys(cx: &mut App) {
+    use gpui_elements::editable_text::actions::{DEFAULT_INPUT_CONTEXT, Enter, default_bindings};
+    cx.bind_keys(default_bindings().as_keybindings(Some(DEFAULT_INPUT_CONTEXT)));
+    cx.bind_keys([KeyBinding::new(
+        "shift-enter",
+        Enter,
+        Some(DEFAULT_INPUT_CONTEXT),
+    )]);
 }
 
 pub mod components;

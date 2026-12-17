@@ -44,7 +44,7 @@ impl ButtonSize {
     ];
 
     /// The height, the padding at the sides, the text's size and its line height.
-    fn metrics(self) -> (f32, f32, f32, f32) {
+    pub(crate) fn metrics(self) -> (f32, f32, f32, f32) {
         match self {
             Self::Mini => (16., 8., 10., 13.),
             Self::Small => (20., 10., 11., 14.),

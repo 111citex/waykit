@@ -675,17 +675,29 @@ impl WgpuContext {
             }
         }
 
-        let (device, queue) = adapter
-            .request_device(&wgpu::DeviceDescriptor {
-                label: Some("gpui_device"),
-                required_features,
-                required_limits,
-                memory_hints: wgpu::MemoryHints::MemoryUsage,
-                trace: wgpu::Trace::Off,
-                experimental_features: wgpu::ExperimentalFeatures::disabled(),
-            })
-            .await
-            .map_err(|e| anyhow::anyhow!("Failed to create wgpu device: {e}"))?;
+        // 10-bit video pictures are read as 16-bit planes.
+        required_features |= adapter.features() & wgpu::Features::TEXTURE_FORMAT_16BIT_NORM;
+        let descriptor = wgpu::DeviceDescriptor {
+            label: Some("gpui_device"),
+            required_features,
+            required_limits,
+            memory_hints: wgpu::MemoryHints::MemoryUsage,
+            trace: wgpu::Trace::Off,
+            experimental_features: wgpu::ExperimentalFeatures::disabled(),
+        };
+        // On Vulkan, with what importing hardware decoders' pictures needs, when the GPU has it,
+        // so video is drawn from the decoder's memory instead of copied through the CPU.
+        #[cfg(target_os = "linux")]
+        let opened = crate::gpu_video::open_with_import(adapter, &descriptor);
+        #[cfg(not(target_os = "linux"))]
+        let opened: Option<(wgpu::Device, wgpu::Queue)> = None;
+        let (device, queue) = match opened {
+            Some(opened) => opened,
+            None => adapter
+                .request_device(&descriptor)
+                .await
+                .map_err(|e| anyhow::anyhow!("Failed to create wgpu device: {e}"))?,
+        };
 
         Ok(CreatedDevice {
             device,

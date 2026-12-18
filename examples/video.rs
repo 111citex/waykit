@@ -131,10 +131,10 @@ fn main() {
                     }) else {
                         break;
                     };
-                    let (decoder, late) = stats.unwrap_or(("none", 0));
+                    let (decoder, conversion, late) = stats.unwrap_or(("none", "none", 0));
                     let seconds = last.0.elapsed().as_secs_f64();
                     println!(
-                        "{state} at {:.1} s: {:.1} frames a second, {} late, decoded by {decoder}",
+                        "{state} at {:.1} s: {:.1} frames a second, {} late, decoded by {decoder} ({conversion})",
                         position.as_secs_f64(),
                         (shown - last.1) as f64 / seconds,
                         late - last.2,

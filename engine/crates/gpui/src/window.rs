@@ -1835,8 +1835,19 @@ pub struct VideoFrameParams<'a> {
     pub size: Size<DevicePixels>,
     /// Another one for each frame.
     pub number: u64,
-    /// The frame's rows, without gaps between them.
-    pub bgra: &'a Arc<[u8]>,
+    /// The frame's pixels.
+    pub pixels: VideoPixels<'a>,
+}
+
+/// A video frame's pixels, for [`VideoFrameParams`].
+#[derive(Clone, Copy)]
+pub enum VideoPixels<'a> {
+    /// BGRA rows, without gaps between them.
+    Bgra(&'a Arc<[u8]>),
+    /// A picture in a decoder's GPU memory, drawn without a copy through the CPU. Give these
+    /// only while [`crate::gpu_video_frames_supported`] says so.
+    #[cfg(target_os = "linux")]
+    Gpu(&'a Arc<crate::GpuVideoFrame>),
 }
 
 impl Window {
@@ -6276,7 +6287,7 @@ impl Window {
     }
 
     /// Paints a frame of a video from a texture of the video's own, which is written over when
-    /// `number` changes. `video` is the same for all its frames, and the frame is BGRA rows.
+    /// `number` changes. `video` is the same for all its frames.
     ///
     /// Let go of the texture with [`App::drop_video`] when the video isn't shown any more.
     pub fn paint_video(
@@ -6294,7 +6305,7 @@ impl Window {
         }
         let tile = self
             .sprite_atlas
-            .video_frame(frame.video, frame.size, frame.number, frame.bgra);
+            .video_frame(frame.video, frame.size, frame.number, frame.pixels);
         if let Some(tile) = tile {
             self.paint_tile(
                 visible_bounds,

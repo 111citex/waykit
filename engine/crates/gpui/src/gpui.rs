@@ -29,6 +29,8 @@ mod platform_scheduler;
 pub(crate) use platform_scheduler::PlatformScheduler;
 mod geometry;
 mod gestures;
+#[cfg(target_os = "linux")]
+mod gpu_video_frame;
 mod global;
 mod input;
 mod inspector;
@@ -185,6 +187,8 @@ pub use transition::*;
 pub use util::{FutureExt, TextRangeExt, Timeout};
 pub use view::*;
 pub use window::*;
+#[cfg(target_os = "linux")]
+pub use gpu_video_frame::*;
 
 #[cfg(not(target_family = "wasm"))]
 pub use pollster::block_on;

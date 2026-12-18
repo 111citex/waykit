@@ -1,4 +1,6 @@
 mod frame_mailbox;
+#[cfg(target_os = "linux")]
+mod gpu_video;
 mod wgpu_atlas;
 mod wgpu_context;
 mod wgpu_renderer;

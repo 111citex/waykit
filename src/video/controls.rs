@@ -1357,7 +1357,7 @@ fn paint_picture(
             video: id,
             size: frame_size,
             number: index as u64 + 1,
-            bgra,
+            pixels: gpui::VideoPixels::Bgra(bgra),
         },
     );
 }

@@ -7,12 +7,13 @@ mod previews;
 pub use controls::{ControlsLook, QualityChosen, VideoControls};
 use previews::Previews;
 
-use alhazen_core::{Player, PlayerConfig, Source, VideoFrame};
+use alhazen_core::{FrameFormat, Player, PlayerConfig, Source, VideoFrame};
 pub use alhazen_core::{PlayerEvent, PlayerState};
 use gpui::{
     App, AppContext, Bounds, Context, Corners, DevicePixels, Element, ElementId, Entity, EntityId,
     EventEmitter, GlobalElementId, InspectorElementId, IntoElement, LayoutId, ObjectFit, Pixels,
-    Refineable as _, Size, Style, StyleRefinement, Styled, Task, VideoFrameParams, Window, size,
+    Refineable as _, Size, Style, StyleRefinement, Styled, Task, VideoFrameParams, VideoPixels,
+    Window, size,
 };
 use std::{
     collections::HashSet,
@@ -37,6 +38,12 @@ pub struct VideoPlayer {
     player: Option<Arc<Player>>,
     state: PlayerState,
     frame: Option<VideoFrame>,
+    /// The frame, when it's in the decoder's GPU memory, as the renderer draws it.
+    #[cfg(target_os = "linux")]
+    gpu_frame: Option<Arc<gpui::GpuVideoFrame>>,
+    /// Whether frames are copied through the CPU even where the GPU could draw them as they
+    /// are: for HDR video, which is tone-mapped on the way, or once the GPU couldn't.
+    copies: bool,
     /// Goes up with each frame shown.
     number: u64,
     shown_size: Option<(u32, u32)>,
@@ -68,13 +75,50 @@ impl VideoPlayer {
         })
         .detach();
         let source = source.into();
-        let opened_source = source.clone();
+        let mut this = Self {
+            id,
+            player: None,
+            state: PlayerState::Loading,
+            frame: None,
+            #[cfg(target_os = "linux")]
+            gpu_frame: None,
+            copies: false,
+            number: 0,
+            shown_size: None,
+            plays: false,
+            volume: 1.,
+            muted: false,
+            speed: 1.,
+            views: HashSet::new(),
+            source,
+            preview_id,
+            previews: None,
+            _open: Task::ready(()),
+            _watch: None,
+        };
+        this.open(None, cx);
+        this
+    }
+
+    /// Opens the source, from `at` if given, without blocking. Frames come from the decoder's
+    /// GPU memory where the renderer can draw them so, unless `copies` says otherwise.
+    fn open(&mut self, at: Option<Duration>, cx: &mut Context<Self>) {
+        #[cfg(target_os = "linux")]
+        let frame_formats = if gpui::gpu_video_frames_supported() && !self.copies {
+            vec![FrameFormat::DmaBuf, FrameFormat::Bgra]
+        } else {
+            vec![FrameFormat::Bgra]
+        };
+        #[cfg(not(target_os = "linux"))]
+        let frame_formats = vec![FrameFormat::Bgra];
+        let opened_source = self.source.clone();
         let open = cx.spawn(async move |this, cx| {
             let opened = cx
                 .background_executor()
                 .spawn(async move {
                     let config = PlayerConfig {
                         prefer_hardware: true,
+                        frame_formats,
                         ..PlayerConfig::default()
                     };
                     Player::open(Source::parse(&opened_source)?, config).map(Arc::new)
@@ -99,6 +143,9 @@ impl VideoPlayer {
                 player.set_muted(this.muted);
                 player.set_speed(this.speed);
                 player.set_max_output_size(this.shown_size);
+                if let Some(at) = at {
+                    player.seek(at);
+                }
                 if this.plays {
                     player.play();
                 }
@@ -129,24 +176,7 @@ impl VideoPlayer {
                 cx.background_executor().timer(LOOK_EVERY).await;
             }
         });
-        Self {
-            id,
-            player: None,
-            state: PlayerState::Loading,
-            frame: None,
-            number: 0,
-            shown_size: None,
-            plays: false,
-            volume: 1.,
-            muted: false,
-            speed: 1.,
-            views: HashSet::new(),
-            source,
-            preview_id,
-            previews: None,
-            _open: open,
-            _watch: None,
-        }
+        self._open = open;
     }
 
     /// Plays, or goes on. It may be called before the video is open.
@@ -258,10 +288,16 @@ impl VideoPlayer {
         self.player.as_ref().and_then(|player| player.duration())
     }
 
-    /// What's decoding it, and how many frames came too late to be shown.
-    pub fn stats(&self) -> Option<(&'static str, u64)> {
+    /// What's decoding it, how its frames get to the screen (`zero-copy` when they're drawn
+    /// straight from the decoder's GPU memory, `gpu` or `cpu` where they're converted and
+    /// copied), and how many frames came too late to be shown.
+    pub fn stats(&self) -> Option<(&'static str, &'static str, u64)> {
         let stats = self.player.as_ref()?.stats();
-        Some((stats.video_backend.unwrap_or("none"), stats.frames_dropped))
+        Some((
+            stats.video_backend.unwrap_or("none"),
+            stats.conversion,
+            stats.frames_dropped,
+        ))
     }
 
     /// How many frames were shown.
@@ -308,7 +344,7 @@ impl VideoPlayer {
     }
 
     /// Takes the frame that's due now. Whether it's another one than before.
-    fn take_due_frame(&mut self) -> bool {
+    fn take_due_frame(&mut self, cx: &mut Context<Self>) -> bool {
         let Some(due) = self
             .player
             .as_ref()
@@ -321,13 +357,40 @@ impl VideoPlayer {
                 !Arc::ptr_eq(old, bgra)
                     || self.frame.as_ref().map(VideoFrame::pts) != Some(due.pts())
             }
-            _ => true,
+            (Some(old), due) => {
+                old.pts() != due.pts() || std::mem::discriminant(old) != std::mem::discriminant(due)
+            }
+            (None, _) => true,
         };
-        if is_new {
-            self.frame = Some(due);
-            self.number += 1;
+        if !is_new {
+            return false;
         }
-        is_new
+        #[cfg(target_os = "linux")]
+        {
+            self.gpu_frame = None;
+            if let VideoFrame::DmaBuf(picture) = &due {
+                let drawable = gpui::gpu_video_frames_supported()
+                    && !picture.color().transfer.is_hdr()
+                    && picture.color().matrix != alhazen_core::color::ColorMatrix::Bt2020;
+                self.gpu_frame = drawable.then(|| gpu_frame(picture)).flatten();
+                if self.gpu_frame.is_none() {
+                    // Copied from now on, from where it is. The old player stops first, so its
+                    // sound doesn't go on next to the new one's.
+                    self.copies = true;
+                    let at = self.position();
+                    if let Some(old) = self.player.take() {
+                        old.pause();
+                    }
+                    self._watch = None;
+                    self.frame = None;
+                    self.open(Some(at), cx);
+                    return false;
+                }
+            }
+        }
+        self.frame = Some(due);
+        self.number += 1;
+        true
     }
 
     fn set_shown_size(&mut self, shown: (u32, u32)) {
@@ -438,21 +501,30 @@ impl Element for Video {
             .clamp_radii_for_quad_size(bounds.size);
         let fit = &self.fit;
         let view = window.current_view();
-        let (id, number, frame) = self.player.update(cx, |player, _| {
+        let (id, number, frame) = self.player.update(cx, |player, cx| {
             player.set_shown_size(shown);
             player.views.insert(view);
-            player.take_due_frame();
+            player.take_due_frame(cx);
             (player.id, player.number, player.frame.clone())
         });
-        if let Some(VideoFrame::Bgra {
-            width,
-            height,
-            bgra,
-            ..
-        }) = &frame
-        {
+        #[cfg(target_os = "linux")]
+        let gpu_frame = self.player.read(cx).gpu_frame.clone();
+        let pixels = match &frame {
+            Some(VideoFrame::Bgra {
+                width,
+                height,
+                bgra,
+                ..
+            }) => Some((*width, *height, VideoPixels::Bgra(bgra))),
+            #[cfg(target_os = "linux")]
+            Some(VideoFrame::DmaBuf(_)) => gpu_frame
+                .as_ref()
+                .map(|gpu| (gpu.width, gpu.height, VideoPixels::Gpu(gpu))),
+            _ => None,
+        };
+        if let Some((width, height, pixels)) = pixels {
             let frame_size: Size<DevicePixels> =
-                size(DevicePixels(*width as i32), DevicePixels(*height as i32));
+                size(DevicePixels(width as i32), DevicePixels(height as i32));
             let place = fit.get_bounds(bounds, frame_size);
             window.paint_video(
                 bounds,
@@ -463,7 +535,7 @@ impl Element for Video {
                     video: id,
                     size: frame_size,
                     number,
-                    bgra,
+                    pixels,
                 },
             );
         }
@@ -471,4 +543,43 @@ impl Element for Video {
             window.request_full_frame_rate();
         }
     }
+}
+
+/// A decoder's picture in GPU memory, as the renderer draws it. `None` if its memory couldn't be
+/// shared.
+#[cfg(target_os = "linux")]
+fn gpu_frame(picture: &alhazen_core::dmabuf::DmaBufFrame) -> Option<Arc<gpui::GpuVideoFrame>> {
+    let objects = picture
+        .objects()
+        .iter()
+        .map(|object| {
+            Some((
+                object.fd().try_clone_to_owned().ok()?,
+                u64::from(object.size),
+                object.modifier,
+            ))
+        })
+        .collect::<Option<Vec<_>>>()?;
+    let planes = picture
+        .planes()
+        .iter()
+        .map(|plane| {
+            (
+                plane.object,
+                u64::from(plane.offset),
+                u64::from(plane.pitch),
+            )
+        })
+        .collect();
+    let color = picture.color();
+    Some(Arc::new(gpui::GpuVideoFrame {
+        width: picture.width(),
+        height: picture.height(),
+        drm_format: picture.drm_format(),
+        objects,
+        planes,
+        bt709: color.matrix == alhazen_core::color::ColorMatrix::Bt709,
+        full_range: color.full_range,
+        keep: Box::new(picture.clone()),
+    }))
 }

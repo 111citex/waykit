@@ -39,6 +39,12 @@ struct PendingUpload {
 enum UploadBytes {
     Owned(Vec<u8>),
     Shared(Arc<[u8]>),
+    /// A decoder's picture in GPU memory, converted into the texture on the GPU.
+    #[cfg(target_os = "linux")]
+    Gpu {
+        frame: Arc<gpui::GpuVideoFrame>,
+        converter: Arc<Mutex<crate::gpu_video::GpuVideoConverter>>,
+    },
 }
 
 impl ops::Deref for UploadBytes {
@@ -48,6 +54,8 @@ impl ops::Deref for UploadBytes {
         match self {
             Self::Owned(bytes) => bytes,
             Self::Shared(bytes) => bytes,
+            #[cfg(target_os = "linux")]
+            Self::Gpu { .. } => &[],
         }
     }
 }
@@ -72,6 +80,11 @@ impl AtlasFrame {
     /// Writes this frame's uploads to the queue. Doing it again does nothing.
     pub(crate) fn flush_uploads(&mut self, queue: &wgpu::Queue) {
         for upload in self.uploads.drain(..) {
+            #[cfg(target_os = "linux")]
+            if let UploadBytes::Gpu { frame, converter } = &upload.data {
+                converter.lock().convert(queue, frame, &upload.texture);
+                continue;
+            }
             queue.write_texture(
                 wgpu::TexelCopyTextureInfo {
                     texture: &upload.texture,
@@ -130,6 +143,9 @@ struct WgpuAtlasState {
     pending_uploads: Vec<PendingUpload>,
     next_texture_identity: u64,
     videos: FxHashMap<u64, VideoTexture>,
+    /// Converts decoders' pictures into video textures, made when the first one comes.
+    #[cfg(target_os = "linux")]
+    gpu_video: Option<Arc<Mutex<crate::gpu_video::GpuVideoConverter>>>,
 }
 
 #[derive(Clone)]
@@ -157,6 +173,8 @@ impl WgpuAtlas {
             pending_uploads: Vec::new(),
             next_texture_identity: 0,
             videos: FxHashMap::default(),
+            #[cfg(target_os = "linux")]
+            gpu_video: None,
         }))
     }
 
@@ -221,6 +239,10 @@ impl WgpuAtlas {
         lock.device = context.device.clone();
         lock.queue = context.queue.clone();
         lock.color_texture_format = context.color_texture_format();
+        #[cfg(target_os = "linux")]
+        {
+            lock.gpu_video = None;
+        }
         lock.storage = WgpuAtlasStorage::default();
         lock.tiles_by_key.clear();
         lock.glyph_cache.clear();
@@ -275,9 +297,9 @@ impl PlatformAtlas for WgpuAtlas {
         video: u64,
         size: Size<DevicePixels>,
         number: u64,
-        bgra: &Arc<[u8]>,
+        pixels: gpui::VideoPixels<'_>,
     ) -> Option<AtlasTile> {
-        self.0.lock().video_frame(video, size, number, bgra)
+        self.0.lock().video_frame(video, size, number, pixels)
     }
 
     fn drop_video(&self, video: u64) {
@@ -437,18 +459,25 @@ impl WgpuAtlasState {
         video: u64,
         size: Size<DevicePixels>,
         number: u64,
-        bgra: &Arc<[u8]>,
+        pixels: gpui::VideoPixels<'_>,
     ) -> Option<AtlasTile> {
         let (width, height) = (
             usize::try_from(size.width.0).ok()?,
             usize::try_from(size.height.0).ok()?,
         );
         let most = self.max_texture_size as usize;
-        if !(1..=most).contains(&width)
-            || !(1..=most).contains(&height)
-            || bgra.len() != width * height * 4
-        {
+        if !(1..=most).contains(&width) || !(1..=most).contains(&height) {
             return None;
+        }
+        match pixels {
+            gpui::VideoPixels::Bgra(bgra) if bgra.len() != width * height * 4 => return None,
+            #[cfg(target_os = "linux")]
+            gpui::VideoPixels::Gpu(frame)
+                if (frame.width, frame.height) != (width as u32, height as u32) =>
+            {
+                return None;
+            }
+            _ => {}
         }
         let known = self
             .videos
@@ -464,10 +493,30 @@ impl WgpuAtlasState {
         };
         if known.is_none_or(|known| known.number != number) {
             let texture = self.storage.get(id)?;
-            let data = if texture.format == wgpu::TextureFormat::Rgba8Unorm {
-                UploadBytes::Owned(swizzle_upload_data(bgra, texture.format))
-            } else {
-                UploadBytes::Shared(bgra.clone())
+            let data = match pixels {
+                gpui::VideoPixels::Bgra(bgra) => {
+                    if texture.format == wgpu::TextureFormat::Rgba8Unorm {
+                        UploadBytes::Owned(swizzle_upload_data(bgra, texture.format))
+                    } else {
+                        UploadBytes::Shared(bgra.clone())
+                    }
+                }
+                #[cfg(target_os = "linux")]
+                gpui::VideoPixels::Gpu(frame) => {
+                    let device = self.device.clone();
+                    let converter = self
+                        .gpu_video
+                        .get_or_insert_with(|| {
+                            Arc::new(Mutex::new(crate::gpu_video::GpuVideoConverter::new(
+                                device,
+                            )))
+                        })
+                        .clone();
+                    UploadBytes::Gpu {
+                        frame: frame.clone(),
+                        converter,
+                    }
+                }
             };
             // A frame that wasn't written yet never will be seen.
             self.pending_uploads.retain(|upload| upload.id != id);
@@ -510,9 +559,11 @@ impl WgpuAtlasState {
             sample_count: 1,
             dimension: wgpu::TextureDimension::D2,
             format,
+            // Drawn into when a decoder's picture is converted on the GPU.
             usage: wgpu::TextureUsages::TEXTURE_BINDING
                 | wgpu::TextureUsages::COPY_DST
-                | wgpu::TextureUsages::COPY_SRC,
+                | wgpu::TextureUsages::COPY_SRC
+                | wgpu::TextureUsages::RENDER_ATTACHMENT,
             view_formats: &[],
         });
         let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
@@ -743,20 +794,20 @@ mod tests {
         let frame = |side: i32| -> Arc<[u8]> { vec![7; (side * side * 4) as usize].into() };
         let waiting = || atlas.0.lock().pending_uploads.len();
 
-        let first = atlas.video_frame(1, square(64), 0, &frame(64)).unwrap();
+        let first = atlas.video_frame(1, square(64), 0, gpui::VideoPixels::Bgra(&frame(64))).unwrap();
         for number in 1..5 {
             let next = atlas
-                .video_frame(1, square(64), number, &frame(64))
+                .video_frame(1, square(64), number, gpui::VideoPixels::Bgra(&frame(64)))
                 .unwrap();
             assert_eq!(next.texture_id, first.texture_id);
             assert_eq!(waiting(), 1, "only the newest is written");
         }
         atlas.before_frame();
-        atlas.video_frame(1, square(64), 4, &frame(64)).unwrap();
+        atlas.video_frame(1, square(64), 4, gpui::VideoPixels::Bgra(&frame(64))).unwrap();
         assert_eq!(waiting(), 0, "it's written once");
 
         // Neither other videos nor images go in it.
-        let other = atlas.video_frame(2, square(64), 0, &frame(64)).unwrap();
+        let other = atlas.video_frame(2, square(64), 0, gpui::VideoPixels::Bgra(&frame(64))).unwrap();
         assert_ne!(other.texture_id, first.texture_id);
         let key = AtlasKey::Image(RenderImageParams {
             image_id: ImageId(1),
@@ -773,15 +824,15 @@ mod tests {
             list.iter().flatten().count()
         };
         let before = count();
-        atlas.video_frame(1, square(32), 5, &frame(32)).unwrap();
+        atlas.video_frame(1, square(32), 5, gpui::VideoPixels::Bgra(&frame(32))).unwrap();
         assert_eq!(count(), before, "the old size's texture is gone");
         atlas.drop_video(1);
         atlas.drop_video(1);
         assert_eq!(count(), before - 1);
         // What doesn't fit its size isn't a frame.
-        assert!(atlas.video_frame(3, square(64), 0, &frame(32)).is_none());
-        assert!(atlas.video_frame(3, square(0), 0, &frame(0)).is_none());
-        assert!(atlas.video_frame(3, square(-1), 0, &frame(1)).is_none());
+        assert!(atlas.video_frame(3, square(64), 0, gpui::VideoPixels::Bgra(&frame(32))).is_none());
+        assert!(atlas.video_frame(3, square(0), 0, gpui::VideoPixels::Bgra(&frame(0))).is_none());
+        assert!(atlas.video_frame(3, square(-1), 0, gpui::VideoPixels::Bgra(&frame(1))).is_none());
         atlas.before_frame();
         Ok(())
     }

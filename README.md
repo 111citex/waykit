@@ -74,6 +74,7 @@ default, and fit in with the rest of the desktop. It is built on
 | | Following GTK and Qt colors, including when they change | Working |
 | Media | Video and sound playback (`video` feature, on by default) | Working |
 | | Video controls in two looks, with preview images while seeking, and fullscreen | Working |
+| | Video drawn straight from the decoder's GPU memory, without copies (Linux, where the decoder can share it) | In progress |
 
 ## Example
 

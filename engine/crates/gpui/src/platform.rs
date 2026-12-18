@@ -2005,14 +2005,14 @@ pub trait PlatformAtlas {
     ) -> Result<GlyphAtlasEntry>;
     fn remove(&self, key: &AtlasKey);
 
-    /// The texture of a video's own, with the frame called `number` in it. The frame is BGRA
-    /// rows, and replaces the one before it.
+    /// The texture of a video's own, with the frame called `number` in it, which replaces the
+    /// one before it.
     fn video_frame(
         &self,
         _video: u64,
         _size: Size<DevicePixels>,
         _number: u64,
-        _bgra: &Arc<[u8]>,
+        _pixels: crate::VideoPixels<'_>,
     ) -> Option<AtlasTile> {
         None
     }

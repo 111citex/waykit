@@ -1950,6 +1950,10 @@ impl ParleyTextSystem {
             let mut builder = layout_context.ranged_builder(font_context, text, 1.0, false);
             builder.set_line_break_override(Some(CHROMIUM_LINE_BREAK_OVERRIDE));
             builder.push_default(StyleProperty::FontSize(f32::from(font_size)));
+            // A word too long for its line breaks inside it, rather than running past the edge
+            // (CSS's overflow-wrap: anywhere): long file names with no spaces, web addresses.
+            // Text that fits still breaks between words only.
+            builder.push_default(StyleProperty::OverflowWrap(parley::OverflowWrap::Anywhere));
 
             let default_optical_settings = self.automatic_optical_sizing.then(|| {
                 [ParleyFontVariation::new(

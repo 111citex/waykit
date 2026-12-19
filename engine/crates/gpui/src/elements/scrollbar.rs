@@ -95,6 +95,7 @@ pub fn scrollbar(id: impl Into<ElementId>, target: impl Into<ScrollbarTarget>) -
         color: gpui_white(0.35),
         active_color: gpui_white(0.6),
         axis: Axis::Vertical,
+        hover_through: false,
     }
 }
 
@@ -111,9 +112,19 @@ pub struct Scrollbar {
     color: Hsla,
     active_color: Hsla,
     axis: Axis,
+    /// Whether hovering it still counts as hovering what's behind it.
+    hover_through: bool,
 }
 
 impl Scrollbar {
+    /// Lets hovering the bar still count as hovering what's behind it: for a bar shown only
+    /// while its area (a `group`) is hovered, which would otherwise hide as the pointer reaches
+    /// it. Its own presses are still its own.
+    pub fn hover_through(mut self) -> Self {
+        self.hover_through = true;
+        self
+    }
+
     /// Makes it a sideways scroll bar, along the bottom edge, for an area that scrolls sideways.
     pub fn horizontal(mut self) -> Self {
         self.axis = Axis::Horizontal;
@@ -231,7 +242,14 @@ impl Element for Scrollbar {
         window: &mut Window,
         _: &mut App,
     ) -> Hitbox {
-        window.insert_hitbox(bounds, HitboxBehavior::BlockMouseExceptScroll)
+        window.insert_hitbox(
+            bounds,
+            if self.hover_through {
+                HitboxBehavior::Normal
+            } else {
+                HitboxBehavior::BlockMouseExceptScroll
+            },
+        )
     }
 
     fn paint(

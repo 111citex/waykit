@@ -23,7 +23,12 @@ pub fn hover_scrollbar(group: impl Into<SharedString>, handle: &ScrollHandle, cx
         .opacity(0.)
         .group_hover_style(group.clone(), |style| style.opacity(1.))
         .transitions(|transitions| transitions.opacity(Duration::from_millis(220).with_easing(ease_in_out)))
-        .child(scrollbar(ElementId::Name(group), handle).colors(theme.scroll_thumb, theme.scroll_thumb_active))
+        .child(
+            scrollbar(ElementId::Name(group), handle)
+                .colors(theme.scroll_thumb, theme.scroll_thumb_active)
+                // Over the bar is still over its area: it stays.
+                .hover_through(),
+        )
 }
 
 /// An area that scrolls up and down smoothly, with a [`hover_scrollbar`]: `content` in a

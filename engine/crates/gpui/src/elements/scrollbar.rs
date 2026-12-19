@@ -301,7 +301,9 @@ impl Element for Scrollbar {
                     smooth.stop(window.scale_factor());
                 }
                 target.scroll_to(thumb.scrolled(top, max), axis);
-                cx.notify(view);
+                // Drawn again for scrolling alone, as the wheel does, so lists keep their rows
+                // instead of building every one again on each move of the thumb.
+                window.notify_scrolled(view, cx);
             }
         };
         window.on_mouse_event({

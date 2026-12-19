@@ -917,6 +917,14 @@ pub trait PlatformWindow: HasWindowHandle + HasDisplayHandle {
     /// Request activation, optionally using an externally supplied token.
     /// Returns whether a request was sent, not whether focus was granted.
     fn activate(&self, token: Option<&str>) -> bool;
+
+    /// Makes this window a child of another app's window, given the handle that app exported
+    /// (on Wayland, `wayland:` and an xdg-foreign handle, as the desktop portal passes them),
+    /// so it stays over that window as its dialog. Returns whether it was asked of the
+    /// compositor; platforms without it return false.
+    fn set_foreign_parent(&self, _handle: &str) -> bool {
+        false
+    }
     /// Requests that the operating system draw attention to this window.
     fn request_attention(&self) {}
     fn is_active(&self) -> bool;

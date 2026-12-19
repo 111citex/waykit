@@ -25,6 +25,7 @@ use wayland_client::{
 };
 use wayland_protocols::wp::viewporter::client::wp_viewport;
 use wayland_protocols::xdg::decoration::zv1::client::zxdg_toplevel_decoration_v1;
+use wayland_protocols::xdg::foreign::zv2::client::zxdg_imported_v2;
 use wayland_protocols::xdg::shell::client::xdg_popup;
 use wayland_protocols::xdg::shell::client::xdg_positioner;
 use wayland_protocols::xdg::shell::client::xdg_surface;
@@ -106,6 +107,8 @@ pub struct WaylandWindowState {
     /// Child surfaces mapped to whether they block this window's input (dialogs
     /// block, popups don't). Children are closed before this window closes.
     children: FxHashMap<ObjectId, bool>,
+    /// Another app's window this one is a child of, imported through xdg-foreign.
+    foreign_parent: Option<zxdg_imported_v2::ZxdgImportedV2>,
     pub surface: wl_surface::WlSurface,
     app_id: Option<String>,
     title: Option<String>,
@@ -628,6 +631,7 @@ impl WaylandWindowState {
             surface_state,
             parent,
             children: FxHashMap::default(),
+            foreign_parent: None,
             surface,
             app_id: options.app_id,
             title,
@@ -1849,6 +1853,24 @@ impl rwh::HasDisplayHandle for WaylandWindow {
 }
 
 impl PlatformWindow for WaylandWindow {
+    fn set_foreign_parent(&self, handle: &str) -> bool {
+        // "wayland:HANDLE", as portals pass it; an X11 parent can't be one of ours.
+        let handle = handle.strip_prefix("wayland:").unwrap_or(handle);
+        if handle.is_empty() || handle.starts_with("x11:") {
+            return false;
+        }
+        let mut state = self.borrow_mut();
+        let Some(importer) = state.globals.foreign_importer.clone() else {
+            return false;
+        };
+        let imported = importer.import_toplevel(handle.to_owned(), &state.globals.qh, ());
+        imported.set_parent_of(&state.surface);
+        if let Some(old) = state.foreign_parent.replace(imported) {
+            old.destroy();
+        }
+        true
+    }
+
     fn bounds(&self) -> Bounds<Pixels> {
         self.borrow().bounds
     }

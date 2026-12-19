@@ -8112,6 +8112,13 @@ impl Window {
         subscription
     }
 
+    /// Makes this window a child of another app's window, from the handle that app exported:
+    /// what the desktop portal passes as `parent_window` (`wayland:…` on Wayland). The window
+    /// then stays over that one, as its dialog. Returns whether the platform could ask for it.
+    pub fn set_foreign_parent(&self, handle: &str) -> bool {
+        self.platform_window.set_foreign_parent(handle)
+    }
+
     /// Focus the current window and bring it to the foreground at the platform level.
     pub fn activate(&self) {
         self.platform_window.activate(None);

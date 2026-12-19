@@ -738,12 +738,16 @@ impl Interactivity {
         W: 'static + Render,
     {
         let value = Arc::new(value);
-        self.on_drag_alt(move |cursor_offset, cursor_style, window, cx| {
-            let view = constructor(value.as_ref(), cursor_offset, window, cx);
+        self.on_drag_alt(move |grabbed_at, cursor_style, window, cx| {
+            let view = constructor(value.as_ref(), grabbed_at, window, cx);
             AnyDrag {
                 view: view.into(),
                 value: value.clone(),
-                cursor_offset,
+                // Held at the pointer, wherever the element was grabbed: a big one grabbed
+                // near its edge would otherwise put the drag's view far from the pointer. The
+                // constructor still gets where it was grabbed, and `on_drag_alt` can set any
+                // offset.
+                cursor_offset: Point::default(),
                 cursor_style,
                 external_payload_source: None,
             }

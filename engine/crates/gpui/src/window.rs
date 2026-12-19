@@ -7588,7 +7588,15 @@ impl Window {
         self.handle_text_selection(event, cx);
 
         if cx.has_active_drag() {
-            if event.is::<MouseMoveEvent>() {
+            if event
+                .downcast_ref::<MouseMoveEvent>()
+                .is_some_and(|event| event.pressed_button.is_none())
+            {
+                // The button was let go where its release never reached the window (outside
+                // it, or in another app the drag went to): the drag is over.
+                cx.active_drag = None;
+                self.refresh();
+            } else if event.is::<MouseMoveEvent>() {
                 // If this was a mouse move event, redraw the window so that the
                 // active drag can follow the mouse cursor.
                 self.refresh();

@@ -6,7 +6,7 @@
 use super::{Button, ButtonSize, ButtonStyle};
 use crate::theme::ActiveTheme as _;
 use gpui::{
-    App, ElementId, FocusHandle, FontWeight, IntoElement, KeyDownEvent, RenderOnce, SharedString,
+    AnyElement, App, ElementId, FocusHandle, FontWeight, IntoElement, KeyDownEvent, RenderOnce, SharedString,
     Window, anchored, deferred, div, hsla, point, prelude::*, px,
 };
 use std::{
@@ -71,6 +71,9 @@ pub struct Alert {
     id: ElementId,
     title: SharedString,
     message: Option<SharedString>,
+    content: Option<AnyElement>,
+    width: f32,
+    focus_first: Option<FocusHandle>,
     buttons: Vec<AlertButton>,
 }
 
@@ -81,8 +84,30 @@ impl Alert {
             id: id.into(),
             title: title.into(),
             message: None,
+            content: None,
+            width: 280.,
+            focus_first: None,
             buttons: Vec::new(),
         }
+    }
+
+    /// Anything more, under the message: a text box, choices.
+    pub fn content(mut self, content: impl IntoElement) -> Self {
+        self.content = Some(content.into_any_element());
+        self
+    }
+
+    /// How wide it is: 280 unless it holds more.
+    pub fn width(mut self, width: f32) -> Self {
+        self.width = width;
+        self
+    }
+
+    /// What takes the keys when it opens, in place of the alert itself: a text box in it.
+    /// Enter and Escape still reach the alert's buttons from there.
+    pub fn focus_first(mut self, focus: FocusHandle) -> Self {
+        self.focus_first = Some(focus);
+        self
     }
 
     /// More about the question, under the title.
@@ -106,10 +131,11 @@ fn appeared(opened: Instant, now: Instant, length: Duration) -> f32 {
 
 impl RenderOnce for Alert {
     fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
+        let focus_first = self.focus_first.clone();
         let state = window.use_keyed_state(self.id.clone(), cx, |window, cx| {
             let focus = cx.focus_handle();
             // Takes the keys as soon as it's shown.
-            let first = focus.clone();
+            let first = focus_first.unwrap_or_else(|| focus.clone());
             window.on_next_frame(move |window, cx| first.focus(window, cx));
             AlertState {
                 focus,
@@ -166,7 +192,7 @@ impl RenderOnce for Alert {
             .flex()
             .flex_col()
             .items_center()
-            .w(px(280.))
+            .w(px(self.width))
             .p(px(18.))
             .gap(px(4.))
             .rounded(px(18.))
@@ -196,6 +222,9 @@ impl RenderOnce for Alert {
                         .text_color(theme.secondary_label)
                         .child(message),
                 )
+            })
+            .when_some(self.content, |this, content| {
+                this.child(div().w_full().mt(px(8.)).child(content))
             })
             .child(
                 div()

@@ -2754,9 +2754,10 @@ impl Dispatch<wl_data_device::WlDataDevice, ()> for WaylandClientStatePtr {
                     };
                     let serial = state.serial_tracker.get(SerialKind::DataDevice);
                     data_offer.accept(serial.as_raw(), Some(main.to_string()));
-                    // Copy or move, as the other app allows: Shift asks for a move.
-                    let preferred = if state.modifiers.shift { DndAction::Move } else { DndAction::Copy };
-                    data_offer.set_actions(DndAction::Copy | DndAction::Move, preferred);
+                    // Copy only: the window decides for itself whether files are moved or copied
+                    // once dropped (by drive and keys), so a source must never be told to delete
+                    // its originals, as a move would.
+                    data_offer.set_actions(DndAction::Copy, DndAction::Copy);
 
                     let receive = |mime: &str| {
                         let pipe = Pipe::new().unwrap();
@@ -2835,11 +2836,6 @@ impl Dispatch<wl_data_device::WlDataDevice, ()> for WaylandClientStatePtr {
                 let Some(drag_window) = state.drag.window.clone() else {
                     return;
                 };
-                // Shift held now asks for a move, as the drop will make one.
-                if let Some(offer) = &state.drag.data_offer {
-                    let preferred = if state.modifiers.shift { DndAction::Move } else { DndAction::Copy };
-                    offer.set_actions(DndAction::Copy | DndAction::Move, preferred);
-                }
                 let position = Point::new(x.into(), y.into());
                 state.drag.position = position;
 

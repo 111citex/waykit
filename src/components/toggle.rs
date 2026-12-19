@@ -436,7 +436,10 @@ impl RenderOnce for SegmentedControl {
                     .justify_center()
                     .w(px(segment))
                     .h_full()
-                    .child(choice)
+                    .px_1()
+                    .overflow_hidden()
+                    // A label longer than its segment is cut short, never run over the next.
+                    .child(div().min_w_0().truncate().child(choice))
                     .when(!disabled, |this| {
                         this.when_some(on_pick, |this, on_pick| {
                             this.on_click(move |_: &ClickEvent, window, cx| {

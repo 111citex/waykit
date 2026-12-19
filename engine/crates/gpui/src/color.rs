@@ -51,6 +51,11 @@ pub fn hsla_to_rgba(color: Hsla) -> Rgba {
     color.into_color()
 }
 
+/// Converts an RGBA color to HSLA, for what takes HSLA, such as a text highlight's background.
+pub fn rgba_to_hsla(color: Rgba) -> Hsla {
+    color.into_color()
+}
+
 /// Multiplies byte alpha by opacity, rounding to nearest.
 ///
 /// Adding 127 rounds up remainders of at least 128 when dividing by 255.

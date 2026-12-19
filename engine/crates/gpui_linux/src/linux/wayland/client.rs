@@ -2740,21 +2740,57 @@ impl Dispatch<wl_data_device::WlDataDevice, ()> for WaylandClientStatePtr {
                     let Some(drag_window) = get_window(&mut state, &surface.id()) else {
                         return;
                     };
+                    // Files, or else a picture, links or text, made into files.
+                    let mimes: Vec<String> = state
+                        .data_offers
+                        .iter()
+                        .find(|wrapper| wrapper.inner.id() == data_offer.id())
+                        .map(|wrapper| wrapper.mime_types().to_vec())
+                        .unwrap_or_default();
+                    let plan = super::drop_data::Plan::of(&mimes);
+                    let Some(main) = plan.main_type() else {
+                        data_offer.destroy();
+                        return;
+                    };
+                    let serial = state.serial_tracker.get(SerialKind::DataDevice);
+                    data_offer.accept(serial.as_raw(), Some(main.to_string()));
+                    // Copy or move, as the other app allows: Shift asks for a move.
+                    let preferred = if state.modifiers.shift { DndAction::Move } else { DndAction::Copy };
+                    data_offer.set_actions(DndAction::Copy | DndAction::Move, preferred);
 
-                    const ACTIONS: DndAction = DndAction::Copy;
-                    data_offer.set_actions(ACTIONS, ACTIONS);
+                    let receive = |mime: &str| {
+                        let pipe = Pipe::new().unwrap();
+                        data_offer.receive(mime.to_string(), unsafe {
+                            BorrowedFd::borrow_raw(pipe.write.as_raw_fd())
+                        });
+                        let read = pipe.read;
+                        drop(pipe.write);
+                        read
+                    };
+                    let list_fd = plan.uri_list.then(|| receive(super::drop_data::URI_LIST));
+                    let picture_fd = plan.picture.as_deref().map(receive);
+                    let text_fd = plan.text.as_deref().filter(|_| plan.picture.is_none()).map(receive);
 
-                    let pipe = Pipe::new().unwrap();
-                    data_offer.receive(FILE_LIST_MIME_TYPE.to_string(), unsafe {
-                        BorrowedFd::borrow_raw(pipe.write.as_raw_fd())
-                    });
-                    let fd = pipe.read;
-                    drop(pipe.write);
-
-                    let read_task = state.common.background_executor.spawn(async {
-                        let buffer = read_fd_with_timeout(fd, PIPE_READ_TIMEOUT)?;
-                        let text = String::from_utf8(buffer)?;
-                        anyhow::Ok(text)
+                    let read_task = state.common.background_executor.spawn(async move {
+                        let read_text = |fd| {
+                            read_fd_with_timeout(fd, PIPE_READ_TIMEOUT)
+                                .ok()
+                                .and_then(|bytes| String::from_utf8(bytes).ok())
+                        };
+                        let list = list_fd.and_then(read_text);
+                        let picture = picture_fd.and_then(|fd| read_fd_with_timeout(fd, PIPE_READ_TIMEOUT).ok());
+                        let text = text_fd.and_then(read_text);
+                        let files: Vec<PathBuf> = list
+                            .as_deref()
+                            .unwrap_or_default()
+                            .lines()
+                            .filter_map(|line| Url::parse(line.trim()).ok())
+                            .filter_map(|url| url.to_file_path().ok())
+                            .collect();
+                        if !files.is_empty() {
+                            return anyhow::Ok(files);
+                        }
+                        Ok(super::drop_data::materialize(&plan, list.as_deref(), picture.as_deref(), text.as_deref())?)
                     });
 
                     let this = this.clone();
@@ -2762,28 +2798,17 @@ impl Dispatch<wl_data_device::WlDataDevice, ()> for WaylandClientStatePtr {
                         .common
                         .foreground_executor
                         .spawn(async move {
-                            let file_list = match read_task.await {
-                                Ok(list) => list,
+                            let found = match read_task.await {
+                                Ok(found) => found,
                                 Err(err) => {
                                     log::error!("error reading drag and drop pipe: {err:?}");
                                     return;
                                 }
                             };
-
-                            let paths: SmallVec<[_; 2]> = file_list
-                                .lines()
-                                .filter_map(|path| Url::parse(path).log_err())
-                                .filter_map(|url| match url.to_file_path() {
-                                    Ok(url) => Some(url),
-                                    Err(()) => {
-                                        log::error!("Failed turn {url:?} into a file path");
-                                        None
-                                    }
-                                })
-                                .collect();
+                            let paths: SmallVec<[_; 2]> = found.into_iter().collect();
                             let position = Point::new(x.into(), y.into());
 
-                            // Prevent dropping text from other programs.
+                            // Nothing that could be taken.
                             if paths.is_empty() {
                                 data_offer.destroy();
                                 return;
@@ -2810,6 +2835,11 @@ impl Dispatch<wl_data_device::WlDataDevice, ()> for WaylandClientStatePtr {
                 let Some(drag_window) = state.drag.window.clone() else {
                     return;
                 };
+                // Shift held now asks for a move, as the drop will make one.
+                if let Some(offer) = &state.drag.data_offer {
+                    let preferred = if state.modifiers.shift { DndAction::Move } else { DndAction::Copy };
+                    offer.set_actions(DndAction::Copy | DndAction::Move, preferred);
+                }
                 let position = Point::new(x.into(), y.into());
                 state.drag.position = position;
 

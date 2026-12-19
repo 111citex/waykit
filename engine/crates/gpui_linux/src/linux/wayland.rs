@@ -2,6 +2,7 @@ mod client;
 mod clipboard;
 mod cursor;
 mod display;
+mod drop_data;
 mod drag_icon;
 mod frame_pacer;
 mod popup;

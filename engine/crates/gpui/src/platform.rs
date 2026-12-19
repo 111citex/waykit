@@ -2821,6 +2821,12 @@ pub struct WindowParams {
     #[cfg_attr(any(target_os = "linux", target_os = "freebsd"), allow(dead_code))]
     pub show: bool,
 
+    /// Whether the window will be see-through: client-drawn decorations, or a transparent or
+    /// blurred background. Known before it's made, so its surface starts that way instead of
+    /// being made again at once (slow on some drivers).
+    #[cfg_attr(not(any(target_os = "linux", target_os = "freebsd")), allow(dead_code))]
+    pub transparent: bool,
+
     /// An image to set as the window icon (X11 and Wayland only)
     /// Wayland requires the xdg-toplevel-icon protocol to be available
     #[cfg_attr(feature = "wayland", allow(dead_code))]

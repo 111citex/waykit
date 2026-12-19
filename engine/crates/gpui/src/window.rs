@@ -1899,6 +1899,8 @@ impl Window {
                 is_minimizable,
                 focus,
                 show,
+                transparent: background_appearance.is_transparent()
+                    || window_decorations == Some(WindowDecorations::Client),
                 display_id,
                 window_min_size,
                 app_id: app_id.clone(),

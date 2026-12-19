@@ -48,6 +48,7 @@ fn instance_binding_entries(source: InstanceBindingSource<'_>) -> Vec<wgpu::Bind
     }
 }
 
+#[derive(Clone)]
 pub(super) struct WgpuPipelines {
     pub(super) quads: WgpuRenderPipeline,
     pub(super) smoothed_quads: WgpuRenderPipeline,
@@ -77,6 +78,7 @@ pub(super) struct WgpuPipelines {
     pub(super) smoothed_blur_composite: WgpuRenderPipeline,
 }
 
+#[derive(Clone)]
 pub(super) struct WgpuRenderPipeline {
     raw: wgpu::RenderPipeline,
     specification: shader::Pipeline,
@@ -105,6 +107,7 @@ impl std::ops::Deref for WgpuRenderPipeline {
     }
 }
 
+#[derive(Clone)]
 pub(super) struct WgpuBindGroupLayouts {
     pub(super) globals: wgpu::BindGroupLayout,
     pub(super) instances: wgpu::BindGroupLayout,

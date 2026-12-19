@@ -99,16 +99,42 @@ impl WgpuResources {
         let device = Arc::clone(&context.device);
         let queue = Arc::clone(&context.queue);
         let renderer_tier = context.renderer_tier();
-        let bind_group_layouts = WgpuBindGroupLayouts::new(&device, renderer_tier);
-        let pipelines = WgpuPipelines::new(
-            &device,
-            &bind_group_layouts,
+        // Made once for each kind of surface, then shared by every window's renderer.
+        let key = (
             surface_config.format,
             surface_config.alpha_mode,
             rendering.path_sample_count,
             dual_source_blending,
-            renderer_tier,
         );
+        let cached = context
+            .renderer_cache
+            .lock()
+            .ok()
+            .and_then(|cache| {
+                cache
+                    .iter()
+                    .find(|(known, _)| *known == key)
+                    .and_then(|(_, made)| made.downcast_ref::<(WgpuBindGroupLayouts, WgpuPipelines)>().cloned())
+            });
+        let (bind_group_layouts, pipelines) = match cached {
+            Some(made) => made,
+            None => {
+                let bind_group_layouts = WgpuBindGroupLayouts::new(&device, renderer_tier);
+                let pipelines = WgpuPipelines::new(
+                    &device,
+                    &bind_group_layouts,
+                    surface_config.format,
+                    surface_config.alpha_mode,
+                    rendering.path_sample_count,
+                    dual_source_blending,
+                    renderer_tier,
+                );
+                if let Ok(mut cache) = context.renderer_cache.lock() {
+                    cache.push((key, Arc::new((bind_group_layouts.clone(), pipelines.clone()))));
+                }
+                (bind_group_layouts, pipelines)
+            }
+        };
         let linear_sampler = |label| {
             device.create_sampler(&wgpu::SamplerDescriptor {
                 label: Some(label),

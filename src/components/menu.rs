@@ -57,7 +57,14 @@ fn give_back(keys: &gpui::Entity<MenuFocus>, window: &mut Window, cx: &mut App) 
 pub struct MenuItem {
     label: SharedString,
     checked: bool,
+    icon: Option<MenuIcon>,
     on_select: Action,
+}
+
+/// A menu item's icon: an SVG drawn in the text's color, or a picture (an app's icon).
+enum MenuIcon {
+    Glyph(&'static [u8]),
+    Picture(std::path::PathBuf),
 }
 
 impl MenuItem {
@@ -69,8 +76,21 @@ impl MenuItem {
         Self {
             label: label.into(),
             checked: false,
+            icon: None,
             on_select: Rc::new(on_select),
         }
+    }
+
+    /// An icon before the label: an SVG's bytes, drawn in the label's color.
+    pub fn icon(mut self, svg: &'static [u8]) -> Self {
+        self.icon = Some(MenuIcon::Glyph(svg));
+        self
+    }
+
+    /// A picture before the label, from a file: an app's icon, say.
+    pub fn icon_image(mut self, path: impl Into<std::path::PathBuf>) -> Self {
+        self.icon = Some(MenuIcon::Picture(path.into()));
+        self
     }
 
     /// Shows a check mark, for the choice that's picked now.
@@ -126,6 +146,7 @@ pub struct Menu {
     surface: Surface,
     opened_at: Option<Instant>,
     on_dismiss: Option<Action>,
+    max_height: Option<f32>,
 }
 
 impl Menu {
@@ -141,6 +162,7 @@ impl Menu {
             surface: Surface::Glass,
             opened_at: None,
             on_dismiss: None,
+            max_height: None,
         }
     }
 
@@ -193,6 +215,13 @@ impl Menu {
     }
 
     /// Called when people click outside it.
+    /// How tall it may be: past that, its items scroll, smoothly, with a scroll bar shown
+    /// while the pointer is over them.
+    pub fn max_height(mut self, height: f32) -> Self {
+        self.max_height = Some(height);
+        self
+    }
+
     pub fn on_dismiss(mut self, on_dismiss: impl Fn(&mut Window, &mut App) + 'static) -> Self {
         self.on_dismiss = Some(Rc::new(on_dismiss));
         self
@@ -292,6 +321,13 @@ impl RenderOnce for Menu {
         let on_dismiss = self.on_dismiss.clone();
         let on_escape = self.on_dismiss.clone();
         let keys_for_keys = keys.clone();
+        // Where the items are scrolled to, kept while the menu's open.
+        let scroll_name: SharedString = format!("menu-{:?}", self.id).into();
+        let scroll = window
+            .use_keyed_state(ElementId::Name(scroll_name.clone()), cx, |_, _| gpui::ScrollHandle::new())
+            .read(cx)
+            .clone();
+        let max_height = self.max_height;
         let panel = div()
             .id(self.id)
             .role(gpui::Role::Menu)
@@ -365,7 +401,8 @@ impl RenderOnce for Menu {
                         .child(title),
                 )
             })
-            .children(self.items.into_iter().enumerate().map(|(index, item)| {
+            ;
+        let items: Vec<gpui::AnyElement> = self.items.into_iter().enumerate().map(|(index, item)| {
                 let hover = (colors.hover, colors.hover_text);
                 let on_select = item.on_select.clone();
                 let focus = item_focus[index].clone();
@@ -420,6 +457,23 @@ impl RenderOnce for Menu {
                                             style.text_color(hover.1)
                                         }),
                                 )
+                            })
+                            // An icon, where there's no check mark.
+                            .when(!item.checked, |slot| match item.icon {
+                                Some(MenuIcon::Glyph(glyph)) => slot.child(
+                                    svg()
+                                        .data(glyph)
+                                        .size(px(15.))
+                                        .m(px(1.5))
+                                        .text_color(colors.text)
+                                        .group_hover_style("menu-item", move |style| {
+                                            style.text_color(hover.1)
+                                        }),
+                                ),
+                                Some(MenuIcon::Picture(path)) => {
+                                    slot.child(gpui::img(path).size(px(16.)).m(px(1.)))
+                                }
+                                None => slot,
                             }),
                     )
                     .child(item.label)
@@ -427,7 +481,29 @@ impl RenderOnce for Menu {
                         give_back(&keys, window, cx);
                         on_select(window, cx)
                     })
-            }));
+                    .into_any_element()
+            }).collect();
+        // Past its height, the items scroll, the title staying.
+        let panel = match max_height {
+            Some(height) => panel.child(
+                div()
+                    .relative()
+                    .group(scroll_name.clone())
+                    .child(
+                        div()
+                            .id(ElementId::Name(format!("{scroll_name}-items").into()))
+                            .max_h(px(height))
+                            .overflow_y_scroll()
+                            .smooth_scroll()
+                            .track_scroll(&scroll)
+                            .flex()
+                            .flex_col()
+                            .children(items),
+                    )
+                    .child(super::hover_scrollbar(scroll_name, &scroll, cx)),
+            ),
+            None => panel.children(items),
+        };
 
         let corner = match self.placement {
             MenuPlacement::Above => div().absolute().top_0(),

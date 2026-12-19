@@ -192,7 +192,19 @@ pub struct WgpuContext {
     renderer_tier: RendererTier,
     device_lost: Arc<AtomicBool>,
     uncaptured_error: Arc<Mutex<Option<String>>>,
+    /// Each window's renderer's pipelines, made once for each surface they're for and shared:
+    /// compiling them took long enough that opening a window was felt.
+    pub(crate) renderer_cache: RendererCache,
 }
+
+/// Renderer pipelines by what they depend on: the surface's format and alpha mode, the path
+/// sample count, and dual-source blending.
+pub(crate) type RendererCache = Mutex<
+    Vec<(
+        (wgpu::TextureFormat, wgpu::CompositeAlphaMode, u32, bool),
+        Arc<dyn std::any::Any + Send + Sync>,
+    )>,
+>;
 
 /// The resource transport selected for a device.
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
@@ -632,6 +644,7 @@ impl WgpuContext {
             renderer_tier: device.renderer_tier,
             device_lost,
             uncaptured_error,
+            renderer_cache: Mutex::new(Vec::new()),
         })
     }
 

@@ -192,6 +192,14 @@ impl TextArea {
         self.state.update(cx, |state, cx| state.emplace(text, cx));
     }
 
+    /// Selects the text from byte `start` to byte `end`, with the caret at `end`.
+    pub fn select_range(&self, start: usize, end: usize, cx: &mut App) {
+        self.state.update(cx, |state, cx| {
+            state.move_to(start, cx);
+            state.select_to(end, cx);
+        });
+    }
+
     /// Empties it.
     pub fn clear(&self, cx: &mut App) {
         self.set_text("", cx);

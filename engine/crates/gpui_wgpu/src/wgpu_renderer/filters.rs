@@ -9,6 +9,8 @@ use gpui_render::{
     shaders::blur::BlurUniforms,
 };
 
+use super::glass::{MapState, glass_parts};
+use super::resources::CoarseBlur;
 use super::{WgpuRenderer, begin_color_render_pass, pipelines};
 
 pub(super) const FILTER_UNIFORMS_PER_COMPOSITE: u64 = 4;
@@ -24,70 +26,18 @@ const _: () = assert!(std::mem::size_of::<BlurUniforms>() == 528);
 /// Glass that only has to be drawn.
 pub(super) struct PreparedGlass {
     bind_group: wgpu::BindGroup,
-    /// Whether each has one shape alone, and where its settings are.
-    parts: SmallVec<[(bool, u32); 8]>,
+    /// How each is drawn, and where its settings are.
+    parts: SmallVec<[(GlassWay, u32); 8]>,
 }
 
-/// How often what's behind is read for a pixel where the glass bends. Phones' pixels are too small
-/// for more to show.
-const GLASS_TAPS: f32 = if cfg!(target_os = "android") { 4.0 } else { 8.0 };
-
-/// The most parts one glass is cut into. More would be no faster.
-pub(super) const MOST_GLASS_PARTS: usize = 48;
-
-/// Cuts glass into rectangles that each have only the shapes that matter there. Most have one,
-/// which is drawn far faster, and what's empty isn't drawn at all.
-fn glass_parts(bounds: Bounds<ScaledPixels>, glass: &gpui::ScaledGlass) -> Vec<(Bounds<ScaledPixels>, gpui::ScaledGlass)> {
-    let count = glass.look[3] as usize;
-    let (width, height) = (bounds.size.width.0, bounds.size.height.0);
-    // Shapes flow into each other up to the melt apart, and the shadow goes about as far.
-    let reach = glass.lens[3].max(34.0 * glass.corners[0][2]);
-    let around: Vec<[f32; 4]> = glass.shapes[..count]
-        .iter()
-        .map(|[x, y, w, h]| [(x - reach).floor().max(0.0), (y - reach).floor().max(0.0), (x + w + reach).ceil().min(width), (y + h + reach).ceil().min(height)])
-        .collect();
-    let lines = |low: usize, high: usize| {
-        let mut lines: Vec<f32> = around.iter().flat_map(|part| [part[low], part[high]]).collect();
-        lines.sort_by(f32::total_cmp);
-        lines.dedup();
-        lines
-    };
-    let (across, down) = (lines(0, 2), lines(1, 3));
-    let mut parts: Vec<([f32; 4], u32)> = Vec::new();
-    for rows in down.windows(2) {
-        let row = parts.len();
-        for columns in across.windows(2) {
-            let here = (0..count).filter(|at| around[*at][0] <= columns[0] && around[*at][2] >= columns[1] && around[*at][1] <= rows[0] && around[*at][3] >= rows[1]).fold(0, |all, at| all | 1 << at);
-            match parts[row..].last_mut() {
-                // Goes on from the one beside it.
-                Some((part, shapes)) if *shapes == here && part[2] == columns[0] => part[2] = columns[1],
-                _ if here != 0 => parts.push(([columns[0], rows[0], columns[1], rows[1]], here)),
-                _ => {}
-            }
-        }
-    }
-    let all = (1u32 << count) - 1;
-    if parts.len() > MOST_GLASS_PARTS {
-        parts = vec![([0.0, 0.0, width, height], all)];
-    }
-    parts
-        .into_iter()
-        .map(|([left, top, right, bottom], shapes)| {
-            let mut own = *glass;
-            let mut to = 0;
-            for at in (0..count).filter(|at| shapes & 1 << at != 0) {
-                (own.shapes[to], own.corners[to]) = (glass.shapes[at], glass.corners[at]);
-                to += 1;
-            }
-            own.look[3] = to as f32;
-            // Where the shapes are measured from, which is no longer where the part begins.
-            own.corners[0][3] = bounds.origin.x.0;
-            own.corners[1][3] = bounds.origin.y.0;
-            own.corners[1][2] = GLASS_TAPS;
-            let part = Bounds::new(point(bounds.origin.x + ScaledPixels(left), bounds.origin.y + ScaledPixels(top)), size(ScaledPixels(right - left), ScaledPixels(bottom - top)));
-            (part, own)
-        })
-        .collect()
+#[derive(Clone, Copy)]
+enum GlassWay {
+    /// All its shapes were worked out before.
+    Mapped,
+    /// There's one shape.
+    Single,
+    /// Any number of shapes, and whatever cuts them.
+    Full,
 }
 
 /// Whether glass blurs so little that it's better not to: blurring starts from half as many
@@ -97,6 +47,18 @@ pub(super) fn is_sharp(blur_radius: f32) -> bool {
 }
 
 impl WgpuRenderer {
+    /// How well glass is drawn from now on.
+    pub fn set_glass_quality(&self, quality: super::GlassQuality) {
+        if let Some(resources) = &self.resources {
+            resources.glass_quality.set(quality);
+        }
+    }
+
+    /// Whether glass was drawn since this was last asked.
+    pub fn take_drew_glass(&self) -> bool {
+        self.resources.as_ref().is_some_and(|resources| resources.drew_glass.take())
+    }
+
     /// Gets everything ready to draw a filter: what it's drawn from is blurred or copied. The
     /// drawing itself is left for a pass that goes on after it, as starting one more is what costs
     /// phones the most.
@@ -116,14 +78,16 @@ impl WgpuRenderer {
             }
             (copy, full_size)
         } else {
-            self.blurred(encoder, source, parameters)?
+            self.blurred_for_glass(encoder, source, parameters)?
         };
         let resources = self.resources();
         let is_cut = parameters.opacity < 1.0 || parameters.clips != <[gpui::RoundedClip<ScaledPixels>; 2]>::default();
-        let parts = glass_parts(parameters.bounds, glass)
+        let map = if is_cut { None } else { self.glass_map(encoder, parameters.bounds, glass) };
+        let taps = resources.glass_quality.get().taps;
+        resources.drew_glass.set(true);
+        let parts = glass_parts(parameters.bounds, glass, map.is_some(), taps)
             .into_iter()
             .map(|(bounds, glass)| {
-                let is_single = glass.look[3] == 1.0 && !is_cut;
                 let uniforms = BlurUniforms::composite(
                     bounds,
                     parameters.content_mask,
@@ -136,16 +100,98 @@ impl WgpuRenderer {
                 )
                 .with_clips(parameters.clips)
                 .with_glass(&glass);
-                (is_single, resources.filter_uniforms.write(&uniforms))
+                let way = match (&map, glass.look[3] == 1.0 && !is_cut) {
+                    (Some(_), _) => GlassWay::Mapped,
+                    (None, true) => GlassWay::Single,
+                    (None, false) => GlassWay::Full,
+                };
+                (way, resources.filter_uniforms.write(&uniforms))
             })
             .collect();
-        Some(PreparedGlass { bind_group: resources.blur_bind_group(&from.0), parts })
+        let bind_group = match &map {
+            Some(map) => resources.glass_bind_group(&from.0, map),
+            None => resources.blur_bind_group(&from.0),
+        };
+        Some(PreparedGlass { bind_group, parts })
+    }
+
+    /// The glass's map, drawn if it's time for that. Shapes that move have none.
+    fn glass_map(&self, encoder: &mut wgpu::CommandEncoder, bounds: Bounds<ScaledPixels>, glass: &gpui::ScaledGlass) -> Option<wgpu::TextureView> {
+        let resources = self.resources();
+        let size = [bounds.size.width.0.ceil() as u32, bounds.size.height.0.ceil() as u32];
+        let most = resources.device.limits().max_texture_dimension_2d;
+        if size.contains(&0) || size.iter().any(|length| *length > most) {
+            return None;
+        }
+        let found = resources.glass_maps.borrow_mut().find(&resources.device, glass, size);
+        let map = match found {
+            MapState::Ready(map) => return Some(map),
+            MapState::None => return None,
+            MapState::Draw(map) => map,
+        };
+        let uniforms = BlurUniforms::copy([size[0] as f32, size[1] as f32]).with_glass(glass);
+        // It reads nothing: the glass's own backdrop is only there to have something bound.
+        let nothing = resources.backdrop_snapshot_view.as_ref().or(resources.scene_color_view.as_ref())?.clone();
+        self.draw_filter_pass(encoder, "glass_map", &resources.pipelines.glass_map, &map, &nothing, uniforms, wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT), None);
+        Some(map)
+    }
+
+    /// What glass blurs, which nobody sees the details of: a quarter of the size does for all but
+    /// slight blurs.
+    fn blurred_for_glass(
+        &self,
+        encoder: &mut wgpu::CommandEncoder,
+        source: &wgpu::TextureView,
+        parameters: &FilterCompositeParameters,
+    ) -> Option<(wgpu::TextureView, [f32; 2])> {
+        let resources = self.resources();
+        let quality = resources.glass_quality.get();
+        if parameters.blur_radius < quality.coarse_from {
+            return self.blurred(encoder, source, parameters);
+        }
+        let (full_width, full_height) = (self.target.width(), self.target.height());
+        let size = [full_width.div_ceil(4).max(1), full_height.div_ceil(4).max(1)];
+        let [blurred, between] = resources
+            .coarse_blur
+            .borrow_mut()
+            .get_or_insert_with(|| [0, 1].map(|_| super::resources::sampled_render_texture(&resources.device, source.texture().format(), size[0], size[1]).1))
+            .clone();
+        let size = size.map(|length| length as f32);
+        let frame = resources.frame.get();
+        let this = CoarseBlur { bounds: parameters.bounds, blur_radius: parameters.blur_radius, frame };
+        let last = resources.coarse_blurred.get();
+        if quality.may_be_late && last == Some(CoarseBlur { frame: frame.wrapping_sub(1), ..this }) {
+            // Next time it's too old.
+            resources.coarse_blurred.set(None);
+            return Some((blurred, size));
+        }
+        // With a second one in the same frame, what's there afterwards is the second's.
+        let is_second = last.is_some_and(|last| last.frame == frame);
+        resources.coarse_blurred.set(Some(if is_second { CoarseBlur { blur_radius: -1.0, ..this } } else { this }));
+
+        let kernel = BlurKernel::for_radius(parameters.blur_radius / 2.0)?;
+        let dilation = GAUSSIAN_CUTOFF_STANDARD_DEVIATIONS * parameters.blur_radius;
+        let scissor = ScissorRectangle::for_blurred_bounds(parameters.bounds, dilation, full_width, full_height).halved();
+        if scissor.is_empty() {
+            return None;
+        }
+        let clear = || wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT);
+        let pipelines = &resources.pipelines;
+        let smaller = BlurUniforms::downsample_to_quarter([full_width as f32, full_height as f32], size);
+        self.draw_filter_pass(encoder, "glass_downsample", &pipelines.blur_downsample, &blurred, source, smaller, clear(), Some(scissor));
+        self.draw_filter_pass(encoder, "glass_blur_horizontal", &pipelines.blur, &between, &blurred, BlurUniforms::gaussian(BlurAxis::Horizontal, size, kernel), clear(), Some(scissor));
+        self.draw_filter_pass(encoder, "glass_blur_vertical", &pipelines.blur, &blurred, &between, BlurUniforms::gaussian(BlurAxis::Vertical, size, kernel), clear(), Some(scissor));
+        Some((blurred, size))
     }
 
     pub(super) fn draw_glass(&self, pass: &mut wgpu::RenderPass<'_>, glass: &PreparedGlass) {
         let pipelines = &self.resources().pipelines;
-        for (is_single, uniform_offset) in &glass.parts {
-            let pipeline = if *is_single { &pipelines.single_glass } else { &pipelines.liquid_glass };
+        for (way, uniform_offset) in &glass.parts {
+            let pipeline = match way {
+                GlassWay::Mapped => &pipelines.mapped_glass,
+                GlassWay::Single => &pipelines.single_glass,
+                GlassWay::Full => &pipelines.liquid_glass,
+            };
             pass.set_pipeline(pipeline);
             pass.set_bind_group(shader_interface::DATA_BIND_GROUP, &glass.bind_group, &[*uniform_offset]);
             pass.draw(0..pipeline.fixed_vertex_count(), 0..1);

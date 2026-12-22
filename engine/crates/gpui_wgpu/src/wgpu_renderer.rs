@@ -19,6 +19,7 @@ mod buffers;
 mod drawing;
 mod filters;
 mod frame;
+mod glass;
 #[cfg(all(feature = "test-support", not(target_family = "wasm")))]
 mod headless;
 mod path_types;
@@ -26,6 +27,7 @@ mod path_types;
 mod picture;
 mod pipelines;
 pub use pipelines::keep_pipelines_in;
+pub use glass::{FrameBudget, GlassQuality};
 pub use platform::WAITED;
 mod platform;
 mod resources;

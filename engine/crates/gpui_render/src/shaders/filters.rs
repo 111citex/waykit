@@ -127,6 +127,8 @@ pub mod blur {
     uniform!(group(1), binding(0), BLUR_LOCALS: BlurUniforms);
     texture!(group(1), binding(1), BLUR_TEXTURE: Texture2D<f32>);
     sampler!(group(1), binding(2), BLUR_SAMPLER: Sampler);
+    /// For glass that has one: each pixel's distance from the edge, and which way is out.
+    texture!(group(1), binding(3), GLASS_MAP: Texture2D<f32>);
 
     #[derive(Clone, Copy, Wgsl)]
     pub struct BlurCompositeVertexData {
@@ -195,6 +197,18 @@ pub mod blur {
                 (get!(BLUR_LOCALS).source_size - 0.5) / get!(BLUR_LOCALS).source_size,
             );
             return texture_sample_level(BLUR_TEXTURE, BLUR_SAMPLER, source_coordinates, 0.0);
+        }
+        if get!(BLUR_LOCALS).downsample_mode == DownsampleMode::QuarterResolution {
+            // Four readings between four pixels each: all sixteen that this one stands for.
+            let source_size = get!(BLUR_LOCALS).source_size;
+            let middle = input.position.xy() / get!(BLUR_LOCALS).target_size * source_size;
+            let last = source_size - 0.5;
+            let first = vec2f(0.5, 0.5);
+            let sum = sample_blur_texture(clamp(middle + vec2f(-1.0, -1.0), first, last) / source_size)
+                + sample_blur_texture(clamp(middle + vec2f(1.0, -1.0), first, last) / source_size)
+                + sample_blur_texture(clamp(middle + vec2f(-1.0, 1.0), first, last) / source_size)
+                + sample_blur_texture(clamp(middle + vec2f(1.0, 1.0), first, last) / source_size);
+            return sum * 0.25;
         }
         texture_sample_level(BLUR_TEXTURE, BLUR_SAMPLER, input.texture_coordinates, 0.0)
     }
@@ -421,7 +435,7 @@ pub mod blur {
         while index < taps {
             let across = (index as f32 + 0.5) / taps as f32 - 0.5;
             // In another order than across the pixel, or its two sides would be colored.
-            let hue = ((index * 3u32) % taps) as f32 / (taps as f32 - 1.0);
+            let hue = ((index * 3u32) % taps) as f32 / max(taps as f32 - 1.0, 1.0);
             let shift = across - bend * glass_slope(field.x + across, lens.y) * (1.0 + spread * (hue - 0.5));
             let weight = vec3f(
                 max(1.0 - 1.6 * hue, 0.0),
@@ -589,6 +603,37 @@ pub mod blur {
             position,
             place,
             glass_shape_field(place, input.shape, input.corner, input.lens.y),
+            input.lens,
+            input.look,
+            input.tint,
+            input.touch,
+            input.corner.z,
+            vec2f(input.frame.z, input.frame.w),
+            input.taps,
+        )
+    }
+
+    /// Draws a map: the field of all shapes, once for as long as they stay as they are.
+    #[fragment]
+    pub fn fragment_glass_map(input: BlurVarying) -> Vec4f {
+        let field = glass_field(input.position.xy());
+        vec4f(field.x, field.y, field.z, 1.0)
+    }
+
+    /// Glass with a map. However many shapes flow into each other, it's one reading.
+    #[fragment]
+    pub fn fragment_mapped_glass(input: SingleGlassVarying) -> Vec4f {
+        if is_clipped(input.clip_distances) {
+            return transparent();
+        }
+        let position = input.position.xy();
+        let place = position - vec2f(input.frame.x, input.frame.y);
+        let map_size = vec2f(input.shape.z, input.shape.w);
+        let field = texture_sample_level(GLASS_MAP, BLUR_SAMPLER, place / map_size, 0.0);
+        glass_pixel(
+            position,
+            place,
+            vec3f(field.x, field.y, field.z),
             input.lens,
             input.look,
             input.tint,

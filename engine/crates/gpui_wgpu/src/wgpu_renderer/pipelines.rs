@@ -83,6 +83,8 @@ pub(super) struct WgpuPipelines {
     pub(super) blur_composite: WgpuRenderPipeline,
     pub(super) liquid_glass: WgpuRenderPipeline,
     pub(super) single_glass: WgpuRenderPipeline,
+    pub(super) mapped_glass: WgpuRenderPipeline,
+    pub(super) glass_map: WgpuRenderPipeline,
     pub(super) smoothed_blur_composite: WgpuRenderPipeline,
 }
 
@@ -315,6 +317,7 @@ impl WgpuBindGroupLayouts {
         uniforms: wgpu::BufferBinding,
         texture: &wgpu::TextureView,
         sampler: &wgpu::Sampler,
+        glass_map: &wgpu::TextureView,
     ) -> wgpu::BindGroup {
         device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("blur"),
@@ -331,6 +334,11 @@ impl WgpuBindGroupLayouts {
                 wgpu::BindGroupEntry {
                     binding: shader::PRIMARY_SAMPLER_BINDING,
                     resource: wgpu::BindingResource::Sampler(sampler),
+                },
+                wgpu::BindGroupEntry {
+                    // GLASS_MAP, in the shader.
+                    binding: 3,
+                    resource: wgpu::BindingResource::TextureView(glass_map),
                 },
             ],
         })
@@ -408,6 +416,7 @@ impl WgpuPipelines {
         );
         let path_target = color_target(surface_format, Some(path_blend_state()));
         let overwrite_target = color_target(surface_format, None);
+        let map_target = color_target(super::glass::GlassMaps::FORMAT, None);
         let composite_target =
             color_target(surface_format, Some(premultiplied_composite_blend_state()));
 
@@ -498,6 +507,8 @@ impl WgpuPipelines {
                 &shader_module,
             ));
             let blur = scope.spawn(|| create(shader::BLUR, &overwrite_target, 1, &shader_module));
+            let mapped_glass = scope.spawn(|| create(shader::MAPPED_GLASS, &composite_target, 1, &shader_module));
+            let glass_map = scope.spawn(|| create(shader::GLASS_MAP, &map_target, 1, &shader_module));
             let single_glass = scope.spawn(|| create(shader::SINGLE_GLASS, &composite_target, 1, &shader_module));
             let liquid_glass = scope.spawn(|| create(shader::LIQUID_GLASS, &composite_target, 1, &shader_module));
             let blur_composite = scope.spawn(|| create(shader::BLUR_COMPOSITE, &composite_target, 1, &shader_module));
@@ -527,6 +538,8 @@ impl WgpuPipelines {
                 surfaces: surfaces.join().expect("a pipeline compiles"),
                 blur_downsample: blur_downsample.join().expect("a pipeline compiles"),
                 blur: blur.join().expect("a pipeline compiles"),
+                mapped_glass: mapped_glass.join().expect("a pipeline compiles"),
+                glass_map: glass_map.join().expect("a pipeline compiles"),
                 single_glass: single_glass.join().expect("a pipeline compiles"),
                 liquid_glass: liquid_glass.join().expect("a pipeline compiles"),
                 blur_composite: blur_composite.join().expect("a pipeline compiles"),

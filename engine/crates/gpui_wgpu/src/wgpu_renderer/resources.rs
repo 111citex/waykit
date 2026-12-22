@@ -1,5 +1,6 @@
+use super::glass::{GlassMaps, GlassQuality};
 use std::{
-    cell::RefCell,
+    cell::{Cell, OnceCell, RefCell},
     num::NonZeroU64,
     sync::{Arc, Mutex},
 };
@@ -51,6 +52,17 @@ pub(super) struct WgpuResources {
     pub(super) surface_cache: RefCell<SurfaceCache>,
     pub(super) filter_uniforms: DynamicUniformBuffer<BlurUniforms>,
     blur_bind_groups: RefCell<BlurBindGroups>,
+    /// For everything that has no map.
+    no_glass_map: OnceCell<wgpu::TextureView>,
+    pub(super) glass_maps: RefCell<GlassMaps>,
+    pub(super) glass_quality: Cell<GlassQuality>,
+    /// Whether any was drawn since it was last asked.
+    pub(super) drew_glass: Cell<bool>,
+    /// A quarter of the target's size each way, for glass that blurs much. Made when first needed.
+    pub(super) coarse_blur: RefCell<Option<[wgpu::TextureView; 2]>>,
+    /// What's in the first of those, from which frame, if nothing came after it.
+    pub(super) coarse_blurred: Cell<Option<CoarseBlur>>,
+    pub(super) frame: Cell<u64>,
     pub(super) globals_buffer: wgpu::Buffer,
     pub(super) globals_bind_group: wgpu::BindGroup,
     pub(super) path_globals_bind_group: wgpu::BindGroup,
@@ -71,10 +83,19 @@ pub(super) struct WgpuResources {
     pub(super) filter_group_views: Vec<wgpu::TextureView>,
 }
 
+/// A blurred part, and what it was made for.
+#[derive(Clone, Copy, PartialEq)]
+pub(super) struct CoarseBlur {
+    pub(super) bounds: gpui::Bounds<gpui::ScaledPixels>,
+    pub(super) blur_radius: f32,
+    pub(super) frame: u64,
+}
+
 #[derive(Default)]
 struct BlurBindGroups {
     uniform_generation: u64,
-    groups: FxHashMap<wgpu::TextureView, wgpu::BindGroup>,
+    /// By what's read, and the map of the glass.
+    groups: FxHashMap<(wgpu::TextureView, wgpu::TextureView), wgpu::BindGroup>,
 }
 
 pub(super) struct ResourceMetadata {
@@ -213,6 +234,13 @@ impl WgpuResources {
             surface_cache: RefCell::new(surface_cache),
             filter_uniforms,
             blur_bind_groups: RefCell::default(),
+            no_glass_map: OnceCell::new(),
+            glass_maps: RefCell::default(),
+            glass_quality: Cell::default(),
+            drew_glass: Cell::new(false),
+            coarse_blur: RefCell::default(),
+            coarse_blurred: Cell::new(None),
+            frame: Cell::new(0),
             globals_buffer,
             globals_bind_group,
             path_globals_bind_group,
@@ -245,6 +273,8 @@ impl WgpuResources {
         self.scene_color_view = None;
         self.backdrop_snapshot_texture = None;
         self.backdrop_snapshot_view = None;
+        *self.coarse_blur.get_mut() = None;
+        self.coarse_blurred.set(None);
         self.blur_ping_texture = None;
         self.blur_ping_view = None;
         self.blur_pong_texture = None;
@@ -256,18 +286,26 @@ impl WgpuResources {
     pub(super) fn finish_frame_uploads(&self) {
         self.filter_uniforms.finish_upload();
         self.surface_uniforms.finish_upload();
+        self.glass_maps.borrow_mut().next_frame();
+        self.frame.set(self.frame.get() + 1);
     }
 
     pub(super) fn blur_bind_group(&self, source: &wgpu::TextureView) -> wgpu::BindGroup {
+        let none = self.no_glass_map.get_or_init(|| super::glass::map_texture(&self.device, [1, 1]));
+        self.glass_bind_group(source, none)
+    }
+
+    pub(super) fn glass_bind_group(&self, source: &wgpu::TextureView, map: &wgpu::TextureView) -> wgpu::BindGroup {
         let mut cache = self.blur_bind_groups.borrow_mut();
         let uniform_generation = self.filter_uniforms.generation();
-        if cache.uniform_generation != uniform_generation {
+        // Maps come and go: those that went aren't kept alive by this.
+        if cache.uniform_generation != uniform_generation || cache.groups.len() > 32 {
             cache.groups.clear();
             cache.uniform_generation = uniform_generation;
         }
         cache
             .groups
-            .entry(source.clone())
+            .entry((source.clone(), map.clone()))
             .or_insert_with(|| {
                 self.bind_group_layouts.create_blur(
                     &self.device,
@@ -278,6 +316,7 @@ impl WgpuResources {
                     },
                     source,
                     &self.surface_sampler,
+                    map,
                 )
             })
             .clone()
@@ -386,7 +425,7 @@ impl WgpuRenderer {
     }
 }
 
-fn sampled_render_texture(
+pub(super) fn sampled_render_texture(
     device: &wgpu::Device,
     format: wgpu::TextureFormat,
     width: u32,

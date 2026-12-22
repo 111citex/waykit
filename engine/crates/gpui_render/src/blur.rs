@@ -80,6 +80,15 @@ impl BlurUniforms {
         )
     }
 
+    /// The same to a quarter of the size, at once.
+    pub fn downsample_to_quarter(source_size: [f32; 2], target_size: [f32; 2]) -> Self {
+        with_texture_sizes(
+            empty_uniforms(DownsampleMode::QuarterResolution),
+            source_size,
+            target_size,
+        )
+    }
+
     pub fn gaussian(axis: BlurAxis, texture_size: [f32; 2], kernel: BlurKernel) -> Self {
         let direction = match axis {
             BlurAxis::Horizontal => vec2f(1.0 / texture_size[0], 0.0),
@@ -153,6 +162,17 @@ pub struct ScissorRectangle {
 }
 
 impl ScissorRectangle {
+    /// The same part of a texture half as large each way.
+    pub fn halved(self) -> Self {
+        let (x, y) = (self.x / 2, self.y / 2);
+        Self {
+            x,
+            y,
+            width: (self.x + self.width).div_ceil(2) - x,
+            height: (self.y + self.height).div_ceil(2) - y,
+        }
+    }
+
     pub fn for_blurred_bounds(
         bounds: Bounds<ScaledPixels>,
         dilation: f32,

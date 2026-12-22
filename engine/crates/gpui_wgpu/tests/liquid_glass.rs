@@ -41,10 +41,14 @@ fn parts_look_like_the_whole() {
                     glass.corners[at] = [*radius, *smoothing, 1., 0.];
                 }
                 let parts = picture(&mut renderer, &glass, blur, false);
+                // By the third time it's known that it stays as it is, so it has its map.
+                let [_, mapped] = [(); 2].map(|()| picture(&mut renderer, &glass, blur, false));
                 let whole = picture(&mut renderer, &glass, blur, true);
-                let most = parts.pixels().zip(whole.pixels()).map(|(a, b)| (0..4).map(|at| a.0[at].abs_diff(b.0[at])).max().unwrap()).max().unwrap();
-                println!("{count} shapes, blur {blur}, touch {touch}: off by at most {most}");
-                assert!(most <= 3, "{count} shapes, blur {blur}: off by {most}");
+                for (way, drawn) in [("parts", &parts), ("map", &mapped)] {
+                    let most = drawn.pixels().zip(whole.pixels()).map(|(a, b)| (0..4).map(|at| a.0[at].abs_diff(b.0[at])).max().unwrap()).max().unwrap();
+                    println!("{count} shapes, blur {blur}, touch {touch}, {way}: off by at most {most}");
+                    assert!(most <= 3, "{count} shapes, blur {blur}, {way}: off by {most}");
+                }
                 assert!(parts.get_pixel(110, 90).0 != picture(&mut renderer, &ScaledGlass { tint: [0., 0., 0., 1.], ..glass }, blur, false).get_pixel(110, 90).0, "the glass is there");
             }
         }

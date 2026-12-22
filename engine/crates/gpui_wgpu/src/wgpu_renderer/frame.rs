@@ -1,7 +1,8 @@
 use super::{
     WgpuRenderer, begin_color_render_pass,
     buffers::{InstanceTransport, InstanceUpload},
-    filters::{FILTER_UNIFORMS_PER_COMPOSITE, FrameUniformRequirements, MOST_GLASS_PARTS, is_sharp},
+    filters::{FILTER_UNIFORMS_PER_COMPOSITE, FrameUniformRequirements, is_sharp},
+    glass::MOST_GLASS_PARTS,
     path_types,
 };
 use gpui::{
@@ -321,7 +322,7 @@ impl FrameRequirements {
             storage_bytes,
             instance_batches,
             uniforms: FrameUniformRequirements {
-                filter_count: (MOST_GLASS_PARTS * scene.backdrop_filters.iter().filter(|filter| filter.glass.is_some()).count()) as u64
+                filter_count: ((MOST_GLASS_PARTS + 1) * scene.backdrop_filters.iter().filter(|filter| filter.glass.is_some()).count()) as u64
                     + FILTER_UNIFORMS_PER_COMPOSITE
                     * (planned.backdrop_filter_count + planned.isolated_filter_count) as u64
                     + u64::from(planned.uses_offscreen_target)

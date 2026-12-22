@@ -535,6 +535,7 @@ mod tests {
                     corner_smoothing: own_smoothing,
                     filters: smallvec![gpui::ScaledFilter::Blur(ScaledPixels(8.))],
                     opacity: 1.,
+                    glass: None,
                 });
                 scene.finish();
                 WgpuRenderer::new_headless(&context, size)?.render_to_image(&scene)

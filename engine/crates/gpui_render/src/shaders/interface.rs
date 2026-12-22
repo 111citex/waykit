@@ -244,7 +244,13 @@ pub const RENDER_BUFFER_LAYOUTS: &[gpui::SceneBufferLayout] = &[
         padding1,
         padding2,
         clip0,
-        clip1
+        clip1,
+        glass_lens,
+        glass_look,
+        glass_tint,
+        glass_touch,
+        glass_shapes,
+        glass_corners
     ),
     render_layout!(crate::path_types::PathSprite, "PathSprite", bounds),
     render_layout!(

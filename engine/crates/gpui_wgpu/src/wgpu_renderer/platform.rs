@@ -17,6 +17,9 @@ use raw_window_handle::{HasDisplayHandle, HasWindowHandle};
 #[path = "surface_tests.rs"]
 mod tests;
 
+/// Microseconds spent waiting for a free picture to draw in, that is for the graphics chip.
+pub static WAITED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
 impl WgpuRenderer {
     /// Creates a renderer whose surface and GPU context follow the native window lifetime.
     #[cfg(not(target_family = "wasm"))]
@@ -124,6 +127,7 @@ impl WgpuRenderer {
         if !self.target.is_configured() {
             return false;
         }
+        let waiting = std::time::Instant::now();
         let frame = match self
             .resources()
             .surface
@@ -152,6 +156,7 @@ impl WgpuRenderer {
                 return false;
             }
         };
+        WAITED.fetch_add(waiting.elapsed().as_micros() as u64, std::sync::atomic::Ordering::Relaxed);
         let view = frame
             .texture
             .create_view(&wgpu::TextureViewDescriptor::default());

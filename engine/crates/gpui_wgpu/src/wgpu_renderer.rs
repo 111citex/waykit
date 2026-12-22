@@ -26,6 +26,7 @@ mod path_types;
 mod picture;
 mod pipelines;
 pub use pipelines::keep_pipelines_in;
+pub use platform::WAITED;
 mod platform;
 mod resources;
 mod settings;

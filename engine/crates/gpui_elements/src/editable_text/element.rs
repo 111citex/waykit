@@ -7,7 +7,7 @@ use gpui::{
     A11ySubtreeBuilder, App, Bounds, CaretPosition, CursorStyle, DefiniteLength, DispatchPhase,
     Display, Element, ElementId, ElementInputHandler, Entity, FocusHandle, Focusable, Hitbox,
     HitboxBehavior, Hsla, InteractiveElement, Interactivity, IntoElement, LayoutId, MouseButton,
-    MouseDownEvent, MouseMoveEvent, MouseUpEvent, PaintQuad, ParagraphDirection, Pixels, Point,
+    LongPressEvent, MouseDownEvent, MouseMoveEvent, MouseUpEvent, PaintQuad, TouchPhase, ParagraphDirection, Pixels, Point,
     ShapedText, SharedString, Size, StatefulInteractiveElement, Style, StyleRefinement, Styled,
     TextAlign, TextLayout, TextLayoutOptions, TextStyle, UnicodeBidi, WeakEntity, Window,
     accesskit, point, px, relative, size,
@@ -647,6 +647,57 @@ impl EditableTextElement {
                 let text_position = event.position - document_origin;
                 state.update(cx, |state, cx| {
                     state.on_mouse_down(event, text_position, window, cx);
+                });
+            }
+        });
+        // A finger held on a word selects it, and going on from there takes in more: a double
+        // click with the button kept down.
+        window.on_mouse_event({
+            let focus_handle = prepaint.focus_handle.clone();
+            let state = entity.clone();
+            move |event: &LongPressEvent, phase, window, cx| {
+                if phase != DispatchPhase::Bubble {
+                    return;
+                }
+                if event.phase == TouchPhase::Started {
+                    if !bounds.contains(&event.start_position) {
+                        return;
+                    }
+                    cx.stop_propagation();
+                    window.prevent_default();
+                    window.capture_long_press(&state);
+                    window.focus(&focus_handle, cx);
+                } else if !window.has_long_press_capture(&state) {
+                    return;
+                }
+                let text_position = event.position - document_origin;
+                state.update(cx, |state, cx| match event.phase {
+                    TouchPhase::Started => {
+                        let press = MouseDownEvent {
+                            button: MouseButton::Left,
+                            position: event.start_position,
+                            click_count: 2,
+                            ..Default::default()
+                        };
+                        state.on_mouse_down(&press, event.start_position - document_origin, window, cx);
+                    }
+                    TouchPhase::Moved => {
+                        let drag = MouseMoveEvent {
+                            position: event.position,
+                            pressed_button: Some(MouseButton::Left),
+                            ..Default::default()
+                        };
+                        state.on_mouse_move(&drag, text_position, window, cx);
+                    }
+                    TouchPhase::Ended | TouchPhase::Cancelled => {
+                        let release = MouseUpEvent {
+                            button: MouseButton::Left,
+                            position: event.position,
+                            click_count: 2,
+                            ..Default::default()
+                        };
+                        state.on_mouse_up(&release, window, cx);
+                    }
                 });
             }
         });

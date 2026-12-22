@@ -3478,7 +3478,8 @@ impl Interactivity {
                                 };
 
                                 let scroll_offset =
-                                    self.clamp_scroll_position(bounds, &style, window, cx);
+                                    self.clamp_scroll_position(bounds, &style, window, cx)
+                                        + point(px(0.), self.overscrolled(window));
                                 let result = f(&style, scroll_offset, hitbox, window, cx);
                                 (result, element_state)
                             },
@@ -3538,6 +3539,11 @@ impl Interactivity {
         let smooth = self.smooth_scroll.as_ref()?;
         (scroll_axis(&style.overflow) == Some(smooth.axis()))
             .then(|| (smooth.layer, smooth.overscan(), smooth.axis()))
+    }
+
+    /// How far past its end this is pulled now.
+    pub(crate) fn overscrolled(&self, window: &mut Window) -> Pixels {
+        self.scroll_offset.as_ref().map_or(px(0.), |offset| window.overscrolled(offset))
     }
 
     fn clamp_scroll_position(
@@ -4597,6 +4603,16 @@ impl Interactivity {
                         } else if !along.is_zero() {
                             smooth.scroll_by(-*along, current_view, window);
                             *along = Pixels::ZERO;
+                        }
+                    }
+                    if let Some(how) = window.touch_scroll
+                        && overflow.y == Overflow::Scroll
+                    {
+                        let ended = event.touch_phase == crate::TouchPhase::Ended;
+                        let moves = window.overscroll(&scroll_offset, delta_y, max, hitbox.bounds.size.height, how, ended);
+                        if moves != delta_y || ended {
+                            delta_y = moves;
+                            window.notify_scrolled(current_view, cx);
                         }
                     }
                     let mut scroll_offset = scroll_offset.borrow_mut();

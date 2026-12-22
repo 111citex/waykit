@@ -1,5 +1,5 @@
 use gpui::{
-    AtlasTextureId, MonochromeSprite, Path, PolychromeSprite, Quad, ScaledPixels, Shadow,
+    AtlasTextureId, MonochromeSprite, Path, PolychromeSprite, Quad, QuadWeight, ScaledPixels, Shadow,
     SubpixelSprite, Underline,
 };
 
@@ -20,17 +20,42 @@ impl WgpuRenderer {
         instances: &mut InstanceUpload,
         pass: &mut wgpu::RenderPass<'_>,
     ) -> frame::DrawResult {
-        let pipelines = &self.resources().pipelines;
-        // Boxes in a row that can use the light shader go together, in the order they're drawn.
-        for run in quads.chunk_by(|a, b| a.is_light() == b.is_light()) {
-            let pipeline = if run[0].is_light() {
-                &pipelines.light_quads
-            } else if smoothed {
-                &pipelines.smoothed_quads
-            } else {
-                &pipelines.quads
-            };
-            self.draw_instances(run, pipeline, instances, pass)?;
+        if quads.is_empty() {
+            return Ok(());
+        }
+        let resources = self.resources();
+        let pipelines = &resources.pipelines;
+        // Given to the graphics chip once, and drawn a part at a time: what a frame may use is
+        // planned from the scene, one copy of each box.
+        let Some(slice) = instances.write(quads) else {
+            return Err(frame::DrawError::CapacityPlanningInvariant);
+        };
+        slice.set_data_bind_group(pass, resources.instances.bind_group());
+        let mut first = slice.range().start;
+        let mut draw = |pipeline: &pipelines::WgpuRenderPipeline, first: u32, count: u32| {
+            pass.set_pipeline(pipeline);
+            pass.draw(0..pipeline.fixed_vertex_count(), first..first + count);
+        };
+        // Boxes in a row that can use the same shader go together, in the order they're drawn.
+        // Smooth corners are drawn after what's between them, so only boxes that can't overlap
+        // (those of the same order) go together.
+        for run in quads.chunk_by(|a, b| {
+            a.weight() == b.weight() && (a.weight() != QuadWeight::LightSmoothed || a.order == b.order)
+        }) {
+            let count = run.len() as u32;
+            if run[0].weight() == QuadWeight::Full {
+                log::debug!("full: {:?} {:?} widths {:?} radii {:?} clips {:?}", run[0].bounds, run[0].background, run[0].border_widths, run[0].corner_radii, run[0].content_mask.clips);
+            }
+            match run[0].weight() {
+                QuadWeight::Light => draw(&pipelines.light_quads, first, count),
+                QuadWeight::LightSmoothed => {
+                    draw(&pipelines.light_smoothed_quads, first, count);
+                    draw(&pipelines.smoothed_corners, first, count);
+                }
+                QuadWeight::Full if smoothed => draw(&pipelines.smoothed_quads, first, count),
+                QuadWeight::Full => draw(&pipelines.quads, first, count),
+            }
+            first += count;
         }
         Ok(())
     }

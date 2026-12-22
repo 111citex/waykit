@@ -506,6 +506,7 @@ impl Element for UniformList {
         };
 
         let shared_scroll_offset = self.interactivity.scroll_offset.clone().unwrap();
+        let pulled_area = shared_scroll_offset.clone();
         let item_height = longest_item_size.height;
         let shared_scroll_to_item = self.scroll_handle.as_mut().and_then(|handle| {
             let mut handle = handle.0.borrow_mut();
@@ -526,6 +527,9 @@ impl Element for UniformList {
             window,
             cx,
             |_style, mut scroll_offset, hitbox, window, cx| {
+                // Past an end only while it's shown: the rows are found without it.
+                let pulled = crate::point(Pixels::ZERO, window.overscrolled(&pulled_area));
+                scroll_offset -= pulled;
                 let y_flipped = if let Some(scroll_handle) = &self.scroll_handle {
                     let scroll_state = scroll_handle.0.borrow();
                     scroll_state.y_flipped
@@ -610,6 +614,8 @@ impl Element for UniformList {
                         }
                         scroll_offset = *updated_scroll_offset
                     }
+
+                    scroll_offset += pulled;
 
                     // A scroll layer has rows past the view to move into.
                     let (above, below) = if window.in_scroll_layer() {

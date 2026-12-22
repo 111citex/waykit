@@ -491,6 +491,9 @@ pub(crate) struct TouchGestureRecognizer {
     tuning: GestureTuning,
     state: TouchGestureState,
     momentum: Option<Momentum>,
+    /// When the glide last moved, and how long that step took.
+    glided_at: Option<Instant>,
+    glide_step: Duration,
     last_tap: Option<CompletedTap>,
 }
 
@@ -577,6 +580,8 @@ impl TouchGestureRecognizer {
             tuning,
             state: TouchGestureState::Idle,
             momentum: None,
+            glided_at: None,
+            glide_step: Duration::ZERO,
             last_tap: None,
         }
     }
@@ -585,7 +590,7 @@ impl TouchGestureRecognizer {
         &mut self,
         event: &TouchEvent,
     ) -> SmallVec<[RecognizedTouchGesture; 2]> {
-        self.handle_event_at(event, Instant::now())
+        self.handle_event_at(event, event.time.unwrap_or_else(Instant::now))
     }
 
     fn handle_event_at(
@@ -788,6 +793,7 @@ impl TouchGestureRecognizer {
                         Axis::Horizontal => velocity.y = 0.,
                     }
                     let speed = (velocity.x.powi(2) + velocity.y.powi(2)).sqrt();
+                    log::info!("lifted: speed {speed:.0}, stopped {finger_stopped}, samples {:?}", touch.velocity_tracker.samples.iter().map(|(at, p)| (now.duration_since(*at).as_millis(), f32::from(p.y).round())).collect::<Vec<_>>());
                     let mut release_delta = event.position - touch.emitted_position;
                     lock_delta_to_axis(&mut release_delta, axis);
                     if speed >= self.tuning.min_fling_velocity {
@@ -813,6 +819,7 @@ impl TouchGestureRecognizer {
                             } else {
                                 0.
                             };
+                            log::info!("glide: {speed:.0} px/s for {duration:?}, {total_distance:.0} px, from {} samples", touch.velocity_tracker.samples.len());
                             self.momentum = Some(Momentum {
                                 position: touch.start_position,
                                 direction,
@@ -965,8 +972,21 @@ impl TouchGestureRecognizer {
     /// Advances post-fling momentum by one frame, returning the scroll step
     /// to dispatch, or `None` when no momentum is in progress. The final step
     /// carries [`TouchPhase::Ended`] to close the synthetic scroll stream.
+    /// Ends the glide after a flick.
+    pub(crate) fn stop_glide(&mut self) {
+        self.momentum = None;
+    }
+
+    /// How long the glide's latest step took, in seconds.
+    pub(crate) fn glide_step(&self) -> f32 {
+        self.glide_step.as_secs_f32()
+    }
+
     pub(crate) fn tick_momentum(&mut self) -> Option<RecognizedTouchGesture> {
-        self.tick_momentum_at(Instant::now())
+        let now = Instant::now();
+        self.glide_step = now.duration_since(self.glided_at.unwrap_or(now)).min(Duration::from_millis(50));
+        self.glided_at = Some(now);
+        self.tick_momentum_at(now)
     }
 
     fn tick_momentum_at(&mut self, now: Instant) -> Option<RecognizedTouchGesture> {
@@ -986,6 +1006,7 @@ impl TouchGestureRecognizer {
         );
         let position = momentum.position;
         if elapsed >= momentum.duration {
+            log::info!("glide done after {elapsed:?}, {distance:.0} px");
             self.momentum = None;
             Some(RecognizedTouchGesture::Scroll(scroll_event(
                 position,

@@ -5,9 +5,9 @@
 //! painted in, along with their content, so rows that scrolled away still count.
 
 use crate::{
-    App, Bounds, ClipboardItem, Hitbox, Hsla, LineLayout, MouseButton, MouseDownEvent,
+    App, Bounds, ClipboardItem, Hitbox, Hsla, LineLayout, LongPressEvent, MouseButton, MouseDownEvent,
     MouseMoveEvent, MouseUpEvent, PaintQuad, Pixels, Point, ResolvedDirection, SelectionStyle,
-    SharedString, TextSelectionKind, Window, px,
+    SharedString, TextSelectionKind, TouchPhase, Window, px,
 };
 use collections::FxHashMap;
 use std::{any::Any, ops::Range, sync::Arc};
@@ -218,6 +218,8 @@ pub(crate) struct TextSelection {
     /// The word or line a double or triple click took, which a drag only adds whole ones to.
     unit: Option<(TextSelectionKind, u64, Range<usize>)>,
     dragging: bool,
+    /// By a finger held on it.
+    held: bool,
     /// Every text seen since the press, in order.
     order: Vec<u64>,
     known: FxHashMap<u64, Known>,
@@ -507,6 +509,37 @@ impl Window {
             && event.button == MouseButton::Left
         {
             self.release_text(cx);
+        } else if let Some(event) = event.downcast_ref::<LongPressEvent>() {
+            self.hold_text(event, cx);
+        }
+    }
+
+    /// A finger held on a word selects it, and going on from there takes in more words: what a
+    /// double click does with the button kept down.
+    fn hold_text(&mut self, event: &LongPressEvent, cx: &mut App) {
+        match event.phase {
+            TouchPhase::Started => {
+                if !cx.propagate_event || self.default_prevented() {
+                    return;
+                }
+                self.press_text(&MouseDownEvent {
+                    button: MouseButton::Left,
+                    position: event.start_position,
+                    click_count: 2,
+                    ..Default::default()
+                });
+                if self.text_selection.dragging {
+                    // It's ours: not a scroll, nor a tap when it ends.
+                    self.prevent_default();
+                    self.text_selection.held = true;
+                }
+            }
+            TouchPhase::Moved if self.text_selection.held => self.drag_text(event.position, cx),
+            TouchPhase::Ended | TouchPhase::Cancelled if self.text_selection.held => {
+                self.text_selection.held = false;
+                self.release_text(cx);
+            }
+            _ => {}
         }
     }
 

@@ -1300,20 +1300,44 @@ pub struct Quad {
     pub padding: u32,
 }
 
+/// How much work a box is to draw.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum QuadWeight {
+    /// One color, a border that's the same on every side, plain round corners or none, and cut by
+    /// nothing but a rectangle: nearly every box there is.
+    Light,
+    /// The same with smooth corners. Only the corners themselves are much work.
+    LightSmoothed,
+    /// Gradients, dashes, different borders, round cuts.
+    Full,
+}
+
 impl Quad {
-    /// Whether it's an ordinary box, which a much lighter shader can draw: one color, a border
-    /// that's the same on every side, plain round corners, and cut by nothing but a rectangle.
-    pub fn is_light(&self) -> bool {
+    /// Whether every corner has room, if not for all of its smoothing.
+    fn corners_keep_apart(&self) -> bool {
+        let c = &self.corner_radii;
+        let largest = [c.top_left, c.top_right, c.bottom_right, c.bottom_left].iter().fold(0f32, |most, r| most.max(r.0));
+        largest.ceil() * 2. <= self.bounds.size.width.0.min(self.bounds.size.height.0)
+    }
+
+    /// Which of the shaders can draw it. The lighter ones matter most on phones.
+    pub fn weight(&self) -> QuadWeight {
         let (none, border) = (ScaledPixels(0.), &self.border_widths);
         let is_round = |corners: &Corners<ScaledPixels>| {
             [corners.top_left, corners.top_right, corners.bottom_right, corners.bottom_left].iter().any(|r| *r != none)
         };
-        self.background.as_solid().is_some()
-            && [border.right, border.bottom, border.left].iter().all(|width| *width == border.top)
-            && (border.top == none || (self.border_color.as_solid().is_some() && self.border_style == BorderStyle::Solid))
-            && (self.corner_smoothing == 0. || !is_round(&self.corner_radii))
+        let widths = [border.top, border.right, border.bottom, border.left];
+        let is_light = self.background.as_solid().is_some()
+            && (!is_round(&self.corner_radii) || widths.iter().all(|width| *width == border.top))
+            && (widths.iter().all(|width| *width == none) || (self.border_color.as_solid().is_some() && self.border_style == BorderStyle::Solid))
             && self.content_mask.fade_out == Edges::default()
-            && self.content_mask.clips.iter().all(|clip| !is_round(&clip.corner_radii))
+            && self.content_mask.clips.iter().all(|clip| !is_round(&clip.corner_radii));
+        match is_light {
+            false => QuadWeight::Full,
+            true if self.corner_smoothing == 0. || !is_round(&self.corner_radii) => QuadWeight::Light,
+            true if self.corners_keep_apart() => QuadWeight::LightSmoothed,
+            true => QuadWeight::Full,
+        }
     }
 }
 

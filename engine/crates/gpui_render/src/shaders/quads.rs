@@ -613,8 +613,8 @@ pub mod quad {
         blend_color(color, antialiased_coverage(distances.outer) * fade)
     }
 
-    /// An ordinary box: one color, corners rounded or not, the same one-color border on every
-    /// side or none, and cut by nothing but a rectangle. Everything it needs comes from the vertex
+    /// An ordinary box: one color, a one-color border or none, and cut by nothing but a
+    /// rectangle. With round corners the border is the same on every side. Everything it needs comes from the vertex
     /// stage: phones' graphics chips take far longer to read a `Quad` for every pixel.
     #[derive(Wgsl)]
     pub struct LightQuadVarying {
@@ -637,7 +637,7 @@ pub mod quad {
         pub radii: Vec4f,
         #[location(5)]
         #[interpolate(flat)]
-        pub border_width: f32,
+        pub border_widths: Vec4f,
     }
 
     #[vertex]
@@ -661,7 +661,12 @@ pub mod quad {
                 quad.corner_radii.bottom_right,
                 quad.corner_radii.bottom_left,
             ),
-            border_width: quad.border_widths.top,
+            border_widths: vec4f(
+                quad.border_widths.top,
+                quad.border_widths.right,
+                quad.border_widths.bottom,
+                quad.border_widths.left,
+            ),
         }
     }
 
@@ -678,22 +683,49 @@ pub mod quad {
             abs(from_middle.x) - input.shape.z + radius,
             abs(from_middle.y) - input.shape.w + radius,
         );
+        let widths = input.border_widths;
+        if radius <= 0.0 {
+            // Straight corners: each side has a border of its own, or none.
+            let from_sides = vec4f(
+                from_middle.y + input.shape.w,
+                input.shape.z - from_middle.x,
+                input.shape.w - from_middle.y,
+                from_middle.x + input.shape.z,
+            );
+            let within = widths - from_sides;
+            if max(max(within.x, within.y), max(within.z, within.w)) < -1.0 {
+                return blend_color(input.fill, 1.0);
+            }
+            let top_right = max(
+                select(-1.0, within.x, widths.x > 0.0),
+                select(-1.0, within.y, widths.y > 0.0),
+            );
+            let bottom_left = max(
+                select(-1.0, within.z, widths.z > 0.0),
+                select(-1.0, within.w, widths.w > 0.0),
+            );
+            let edge = saturate(PIXEL_ANTIALIAS_RADIUS + max(top_right, bottom_left));
+            let color = mix(
+                input.fill,
+                over(input.fill, input.border),
+                vec4f(edge, edge, edge, edge),
+            );
+            return blend_color(color, 1.0);
+        }
         let outside = length(vec2f(max(beyond.x, 0.0), max(beyond.y, 0.0)));
         let distance = outside + min(max(beyond.x, beyond.y), 0.0) - radius;
         // Well inside, which is nearly everywhere, it's the box's own color.
-        if distance < -(input.border_width + 1.0) {
+        if distance < -(widths.x + 1.0) {
             return blend_color(input.fill, 1.0);
         }
         let edge = select(
             0.0,
-            1.0 - antialiased_coverage(distance + input.border_width),
-            input.border_width > 0.0,
+            1.0 - antialiased_coverage(distance + widths.x),
+            widths.x > 0.0,
         );
         let with_border = over(input.fill, input.border);
         let color = mix(input.fill, with_border, vec4f(edge, edge, edge, edge));
-        // A box without round corners ends exactly at its edge, as the other shader has it.
-        let coverage = select(1.0, antialiased_coverage(distance), radius > 0.0);
-        blend_color(color, coverage)
+        blend_color(color, antialiased_coverage(distance))
     }
 
     #[derive(Wgsl)]
@@ -770,6 +802,223 @@ pub mod quad {
             border_color0: vertex.border.color0,
             border_color1: vertex.border.color1,
         }
+    }
+
+    /// The four corners alone of a box with smooth corners: each as large as its curve reaches.
+    /// What's between them is `vertex_light_smoothed_quad`'s. A corner is measured from its own
+    /// tip, so nothing of the box needs reading for every pixel.
+    /// How smooth a box's corners can be with its size: where two curves would meet, they start
+    /// later, down to plain round ones.
+    pub fn light_smoothing(quad: Quad) -> f32 {
+        let radii = corner_values(quad.corner_radii);
+        let largest = max(max(radii.x, radii.y), max(radii.z, radii.w));
+        let room = floor(0.5 * min(quad.bounds.size.x, quad.bounds.size.y));
+        clamp(room / max(largest, 0.001) - 1.0, 0.0, clamp(quad.corner_smoothing, 0.0, 1.0))
+    }
+
+    #[derive(Wgsl)]
+    pub struct SmoothCornerVarying {
+        #[builtin(position)]
+        pub position: Vec4f,
+        #[location(0)]
+        pub clip_distances: Vec4f,
+        /// From the corner's tip, outward.
+        #[location(1)]
+        pub from_tip: Vec2f,
+        #[location(2)]
+        #[interpolate(flat)]
+        pub fill: Vec4f,
+        #[location(3)]
+        #[interpolate(flat)]
+        pub border: Vec4f,
+        /// Radius, smoothing, the curve's power, and the border's width.
+        #[location(4)]
+        #[interpolate(flat)]
+        pub shape: Vec4f,
+    }
+
+    #[vertex]
+    pub fn vertex_smoothed_corners(
+        #[builtin(vertex_index)] vertex_id: u32,
+        #[builtin(instance_index)] instance_id: u32,
+    ) -> SmoothCornerVarying {
+        let quad = get!(QUADS)[instance_id as usize];
+        let vertex = prepare_quad_vertex(vertex_id, instance_id, quad);
+        let corner = vertex_id / 6u32;
+        let step = vertex_id % 6u32;
+        // Two triangles: 0 1 2, 2 1 3.
+        let place = select(select(select(step, 2u32, step == 3u32), 1u32, step == 4u32), 3u32, step == 5u32);
+        let is_right = corner == 1u32 || corner == 2u32;
+        let is_lower = corner > 1u32;
+        let radii = corner_values(quad.corner_radii);
+        let radius = select(
+            select(radii.x, radii.y, corner == 1u32),
+            select(radii.z, radii.w, corner == 3u32),
+            is_lower,
+        );
+        let smoothing = light_smoothing(quad);
+        let reaches = ceil(normalized_superellipse_reaches(quad.corner_radii, smoothing));
+        let reach = select(
+            select(reaches.x, reaches.y, corner == 1u32),
+            select(reaches.z, reaches.w, corner == 3u32),
+            is_lower,
+        );
+        let end = quad.bounds.origin + quad.bounds.size;
+        let bounds = Bounds {
+            origin: vec2f(
+                select(quad.bounds.origin.x, end.x - reach, is_right),
+                select(quad.bounds.origin.y, end.y - reach, is_lower),
+            ),
+            size: vec2f(reach, reach),
+        };
+        let piece = rectangle_vertex(place, bounds);
+        SmoothCornerVarying {
+            position: piece.clip_position,
+            clip_distances: clip_distances(piece.viewport_position, quad.content_mask.bounds),
+            from_tip: vec2f(
+                select(
+                    quad.bounds.origin.x - piece.viewport_position.x,
+                    piece.viewport_position.x - end.x,
+                    is_right,
+                ),
+                select(
+                    quad.bounds.origin.y - piece.viewport_position.y,
+                    piece.viewport_position.y - end.y,
+                    is_lower,
+                ),
+            ),
+            fill: vertex.fill.solid,
+            border: vertex.border.solid,
+            shape: vec4f(
+                radius,
+                smoothing,
+                normalized_superellipse_power(smoothing),
+                quad.border_widths.top,
+            ),
+        }
+    }
+
+    #[fragment]
+    pub fn fragment_smoothed_corners(input: SmoothCornerVarying) -> Vec4f {
+        if is_clipped(input.clip_distances) {
+            return transparent();
+        }
+        // Well inside the curve, its powers needn't be worked out: at three fifths of its reach
+        // both ways, it's still a tenth of that away.
+        let reach = input.shape.x * (1.0 + input.shape.y);
+        if max(input.from_tip.x, input.from_tip.y) < -0.4 * reach
+            && 0.1 * reach > input.shape.w + 1.0
+        {
+            return blend_color(input.fill, 1.0);
+        }
+        let distance = normalized_superellipse_signed_distance_from_corner(
+            input.from_tip,
+            input.shape.x,
+            input.shape.y,
+            input.shape.z,
+        );
+        let edge = select(
+            0.0,
+            1.0 - antialiased_coverage(distance + input.shape.w),
+            input.shape.w > 0.0,
+        );
+        let color = mix(
+            input.fill,
+            over(input.fill, input.border),
+            vec4f(edge, edge, edge, edge),
+        );
+        blend_color(color, antialiased_coverage(distance))
+    }
+
+    #[derive(Wgsl)]
+    pub struct LightSmoothedQuadVarying {
+        #[builtin(position)]
+        pub position: Vec4f,
+        #[location(0)]
+        pub clip_distances: Vec4f,
+        #[location(1)]
+        #[interpolate(flat)]
+        pub fill: Vec4f,
+        #[location(2)]
+        #[interpolate(flat)]
+        pub border: Vec4f,
+        #[location(3)]
+        #[interpolate(flat)]
+        pub shape: Vec4f,
+        /// The corners' pieces, left out here: how far each goes, across and down.
+        #[location(4)]
+        #[interpolate(flat)]
+        pub across: Vec4f,
+        #[location(5)]
+        #[interpolate(flat)]
+        pub down: Vec4f,
+        #[location(6)]
+        #[interpolate(flat)]
+        pub border_width: f32,
+    }
+
+    #[vertex]
+    pub fn vertex_light_smoothed_quad(
+        #[builtin(vertex_index)] vertex_id: u32,
+        #[builtin(instance_index)] instance_id: u32,
+    ) -> LightSmoothedQuadVarying {
+        let quad = get!(QUADS)[instance_id as usize];
+        let vertex = prepare_quad_vertex(vertex_id, instance_id, quad);
+        let smoothing = light_smoothing(quad);
+        let reaches = ceil(normalized_superellipse_reaches(quad.corner_radii, smoothing));
+        let half_size = quad.bounds.size / 2.0;
+        let middle = quad.bounds.origin + half_size;
+        LightSmoothedQuadVarying {
+            position: vertex.position,
+            clip_distances: vertex.clip_distances,
+            fill: vertex.fill.solid,
+            border: vertex.border.solid,
+            shape: vec4f(middle.x, middle.y, half_size.x, half_size.y),
+            across: reaches,
+            down: reaches,
+            border_width: quad.border_widths.top,
+        }
+    }
+
+    #[fragment]
+    pub fn fragment_light_smoothed_quad(input: LightSmoothedQuadVarying) -> Vec4f {
+        if is_clipped(input.clip_distances) {
+            return transparent();
+        }
+        let from_middle = vec2f(input.position.x - input.shape.x, input.position.y - input.shape.y);
+        let is_left = from_middle.x < 0.0;
+        let is_upper = from_middle.y < 0.0;
+        let across = select(
+            select(input.across.z, input.across.w, is_left),
+            select(input.across.y, input.across.x, is_left),
+            is_upper,
+        );
+        let down = select(
+            select(input.down.z, input.down.w, is_left),
+            select(input.down.y, input.down.x, is_left),
+            is_upper,
+        );
+        let from_side = input.shape.z - abs(from_middle.x);
+        let from_end = input.shape.w - abs(from_middle.y);
+        if from_side < across && from_end < down {
+            return transparent();
+        }
+        let within = min(from_side, from_end);
+        // Past the border, which is nearly everywhere, it's the box's own color.
+        if within > input.border_width + 1.0 {
+            return blend_color(input.fill, 1.0);
+        }
+        let edge = select(
+            0.0,
+            1.0 - antialiased_coverage(input.border_width - within),
+            input.border_width > 0.0,
+        );
+        let color = mix(
+            input.fill,
+            over(input.fill, input.border),
+            vec4f(edge, edge, edge, edge),
+        );
+        blend_color(color, 1.0)
     }
 
     #[fragment]

@@ -1623,10 +1623,13 @@ pub struct Window {
     #[cfg(feature = "profiler")]
     window_profiler: profiler::WindowProfiler,
     last_input_modality: InputModality,
-    touch_gestures: TouchGestureRecognizer,
+    pub(crate) touch_gestures: TouchGestureRecognizer,
     touch_prediction_enabled: bool,
     long_press_timer: Option<Task<()>>,
     long_press_capture: Option<EntityId>,
+    /// Set while a finger's scroll, or the glide after it, is dispatched.
+    pub(crate) touch_scroll: Option<crate::overscroll::TouchScroll>,
+    pub(crate) overscrolls: Vec<crate::overscroll::Overscroll>,
     pub(crate) refreshing: bool,
     /// Nothing but scrolling called for the frame being drawn.
     pub(crate) only_scrolled: bool,
@@ -2472,6 +2475,8 @@ impl Window {
             touch_prediction_enabled: true,
             long_press_timer: None,
             long_press_capture: None,
+            touch_scroll: None,
+            overscrolls: Vec::new(),
             refreshing: false,
             only_scrolled: false,
             frames_drawn: 0,
@@ -7457,7 +7462,9 @@ impl Window {
             RecognizedTouchGesture::Scroll(scroll_wheel) => {
                 self.mouse_position = scroll_wheel.position;
                 cx.propagate_event = true;
+                self.touch_scroll.get_or_insert(crate::overscroll::TouchScroll::Finger);
                 self.dispatch_mouse_event(&scroll_wheel, cx);
+                self.touch_scroll = None;
             }
             RecognizedTouchGesture::Tap { down, up } => {
                 self.mouse_position = up.position;
@@ -7525,6 +7532,7 @@ impl Window {
     fn schedule_touch_momentum_tick(&mut self) {
         self.on_next_frame(|window, cx| {
             if let Some(gesture) = window.touch_gestures.tick_momentum() {
+                window.touch_scroll = Some(crate::overscroll::TouchScroll::Glide);
                 window.dispatch_recognized_touch_gesture(gesture, cx);
             }
             if window.touch_gestures.has_momentum() {

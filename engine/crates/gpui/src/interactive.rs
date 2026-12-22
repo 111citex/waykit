@@ -123,6 +123,9 @@ pub struct TouchEvent {
     pub phase: TouchPhase,
     /// The position of the touch in window coordinates.
     pub position: Point<Pixels>,
+    /// When it happened, if the platform says. Several can be handed over at once, a while after:
+    /// a flick's speed is only right with their own times.
+    pub time: Option<std::time::Instant>,
     /// Where the platform predicts the touch will be roughly one frame from
     /// now, in the same coordinate space as `position`, when the platform
     /// offers a prediction for a [`TouchPhase::Moved`] event.

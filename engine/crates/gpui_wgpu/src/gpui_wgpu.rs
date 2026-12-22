@@ -7,6 +7,7 @@ mod wgpu_renderer;
 
 pub use wgpu;
 pub use wgpu_renderer::keep_pipelines_in;
+pub use wgpu_renderer::WAITED;
 pub use wgpu_atlas::*;
 pub use wgpu_context::*;
 #[cfg(all(feature = "test-support", not(target_family = "wasm")))]

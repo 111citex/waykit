@@ -48,6 +48,8 @@ pub enum DataLayout {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum VertexCount {
     Rectangle,
+    /// Four rectangles, one in each corner.
+    Corners,
     FullscreenTriangle,
     Dynamic,
 }
@@ -62,6 +64,7 @@ impl VertexCount {
     pub const fn fixed(self) -> Option<u32> {
         match self {
             Self::Rectangle => Some(RECTANGLE_VERTEX_COUNT),
+            Self::Corners => Some(24),
             Self::FullscreenTriangle => Some(FULLSCREEN_TRIANGLE_VERTEX_COUNT),
             Self::Dynamic => None,
         }
@@ -98,6 +101,8 @@ macro_rules! define_pipelines {
 define_pipelines! {
     QUADS: "quads", vertex_quad, fragment_quad, TriangleStrip, Instances, Rectangle;
     LIGHT_QUADS: "light_quads", vertex_light_quad, fragment_light_quad, TriangleStrip, Instances, Rectangle;
+    LIGHT_SMOOTHED_QUADS: "light_smoothed_quads", vertex_light_smoothed_quad, fragment_light_smoothed_quad, TriangleStrip, Instances, Rectangle;
+    SMOOTHED_CORNERS: "smoothed_corners", vertex_smoothed_corners, fragment_smoothed_corners, TriangleList, Instances, Corners;
     SMOOTHED_QUADS: "smoothed_quads", vertex_smoothed_quad, fragment_smoothed_quad, TriangleStrip, Instances, Rectangle;
     SHADOWS: "shadows", vertex_shadow, fragment_shadow, TriangleStrip, Instances, Rectangle;
     SMOOTHED_SHADOWS: "smoothed_shadows", vertex_smoothed_shadow, fragment_smoothed_shadow, TriangleStrip, Instances, Rectangle;

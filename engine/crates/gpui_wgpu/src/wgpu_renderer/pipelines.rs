@@ -65,6 +65,7 @@ pub(super) struct WgpuPipelines {
     pub(super) underlines: WgpuRenderPipeline,
     pub(super) monochrome_sprites: WgpuRenderPipeline,
     pub(super) subpixel_sprites: Option<WgpuRenderPipeline>,
+    pub(super) light_pictures: WgpuRenderPipeline,
     pub(super) polychrome_sprites: WgpuRenderPipeline,
     pub(super) smoothed_polychrome_sprites: WgpuRenderPipeline,
     #[cfg_attr(
@@ -487,6 +488,7 @@ impl WgpuPipelines {
                     module,
                 )
             }));
+            let light_pictures = scope.spawn(|| create(shader::LIGHT_PICTURES, &scene_target, 1, &shader_module));
             let polychrome_sprites = scope.spawn(|| create(
                 shader::POLYCHROME_SPRITES,
                 &scene_target,
@@ -533,6 +535,7 @@ impl WgpuPipelines {
                 underlines: underlines.join().expect("a pipeline compiles"),
                 monochrome_sprites: monochrome_sprites.join().expect("a pipeline compiles"),
                 subpixel_sprites: subpixel_sprites.join().expect("a pipeline compiles"),
+                light_pictures: light_pictures.join().expect("a pipeline compiles"),
                 polychrome_sprites: polychrome_sprites.join().expect("a pipeline compiles"),
                 smoothed_polychrome_sprites: smoothed_polychrome_sprites.join().expect("a pipeline compiles"),
                 surfaces: surfaces.join().expect("a pipeline compiles"),
@@ -845,7 +848,7 @@ mod tests {
             all(target_os = "windows", feature = "wgpu-surfaces")
         ))]
         let _surface = layouts.create_surface(device, binding(), &view, &view, &sampler);
-        let _blur = layouts.create_blur(device, binding(), &view, &sampler);
+        let _blur = layouts.create_blur(device, binding(), &view, &sampler, &view);
         Ok(())
     }
 

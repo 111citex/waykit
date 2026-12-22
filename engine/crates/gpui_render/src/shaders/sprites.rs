@@ -222,6 +222,83 @@ pub mod polychrome_sprite {
     }
 
     #[derive(Wgsl)]
+    pub struct LightPictureVarying {
+        #[builtin(position)]
+        pub position: Vec4f,
+        #[location(0)]
+        pub tile_position: Vec2f,
+        #[location(1)]
+        pub clip_distances: Vec4f,
+        /// Its origin and size.
+        #[location(2)]
+        #[interpolate(flat)]
+        pub bounds: Vec4f,
+        #[location(3)]
+        #[interpolate(flat)]
+        pub radii: Vec4f,
+        #[location(4)]
+        #[interpolate(flat)]
+        pub opacity: f32,
+    }
+
+    /// An ordinary picture: in its own colors, with straight or round corners, and cut by nothing
+    /// but a rectangle. Nothing of it has to be read for every pixel, which phones' graphics chips
+    /// are slow at.
+    #[vertex]
+    pub fn vertex_light_picture(
+        #[builtin(vertex_index)] vertex_id: u32,
+        #[builtin(instance_index)] instance_id: u32,
+    ) -> LightPictureVarying {
+        let sprite = get!(POLYCHROME_SPRITES)[instance_id as usize];
+        let vertex = prepare_polychrome_vertex(vertex_id, instance_id, sprite);
+        LightPictureVarying {
+            position: vertex.position,
+            tile_position: vertex.tile_position,
+            clip_distances: vertex.clip_distances,
+            bounds: vec4f(
+                sprite.bounds.origin.x,
+                sprite.bounds.origin.y,
+                sprite.bounds.size.x,
+                sprite.bounds.size.y,
+            ),
+            radii: vec4f(
+                sprite.corner_radii.top_left,
+                sprite.corner_radii.top_right,
+                sprite.corner_radii.bottom_right,
+                sprite.corner_radii.bottom_left,
+            ),
+            opacity: sprite.opacity,
+        }
+    }
+
+    #[fragment]
+    pub fn fragment_light_picture(input: LightPictureVarying) -> Vec4f {
+        if is_clipped(input.clip_distances) {
+            return transparent();
+        }
+        let color = texture_sample_level(
+            POLYCHROME_TEXTURE,
+            POLYCHROME_SAMPLER,
+            input.tile_position,
+            0.0,
+        );
+        let distance = rounded_rectangle_signed_distance(
+            input.position.xy(),
+            Bounds {
+                origin: vec2f(input.bounds.x, input.bounds.y),
+                size: vec2f(input.bounds.z, input.bounds.w),
+            },
+            Corners {
+                top_left: input.radii.x,
+                top_right: input.radii.y,
+                bottom_right: input.radii.z,
+                bottom_left: input.radii.w,
+            },
+        );
+        blend_color(color, input.opacity * antialiased_coverage(distance))
+    }
+
+    #[derive(Wgsl)]
     pub struct PolychromeSpriteVarying {
         #[builtin(position)]
         pub position: Vec4f,

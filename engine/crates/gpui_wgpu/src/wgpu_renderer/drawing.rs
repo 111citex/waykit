@@ -148,7 +148,9 @@ impl WgpuRenderer {
             return Ok(());
         };
         let pipelines = &self.resources().pipelines;
-        let pipeline = if smoothed {
+        let pipeline = if sprites.iter().all(PolychromeSprite::is_light) {
+            &pipelines.light_pictures
+        } else if smoothed {
             &pipelines.smoothed_polychrome_sprites
         } else {
             &pipelines.polychrome_sprites

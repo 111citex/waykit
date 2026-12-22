@@ -150,6 +150,23 @@ impl Window {
     }
 }
 
+impl Window {
+    /// Whether what scrolls now is the glide after a flick, and no longer a finger.
+    pub fn is_gliding(&self) -> bool {
+        self.touch_scroll == Some(TouchScroll::Glide)
+    }
+
+    /// How fast the finger let go, in pixels a second, for as long as it glides on.
+    pub fn glide_speed(&self) -> Option<Point<f32>> {
+        self.touch_gestures.glide_speed()
+    }
+
+    /// Ends the glide after a flick, for those that go on from there on their own.
+    pub fn stop_gliding(&mut self) {
+        self.touch_gestures.stop_glide();
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -171,6 +171,8 @@ impl InputEvent for MouseDownEvent {
         PlatformInput::MouseDown(self)
     }
 }
+/// Told to those that listen before anything is made of it: no tap, no pan, no pinch.
+impl MouseEvent for TouchEvent {}
 impl MouseEvent for MouseDownEvent {}
 
 impl MouseDownEvent {

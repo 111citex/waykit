@@ -971,6 +971,11 @@ impl TouchGestureRecognizer {
     /// to dispatch, or `None` when no momentum is in progress. The final step
     /// carries [`TouchPhase::Ended`] to close the synthetic scroll stream.
     /// Ends the glide after a flick.
+    /// How fast the finger was when it let go, in pixels a second, for as long as it glides.
+    pub(crate) fn glide_speed(&self) -> Option<Point<f32>> {
+        self.momentum.as_ref().map(|momentum| point(momentum.direction.x * momentum.speed, momentum.direction.y * momentum.speed))
+    }
+
     pub(crate) fn stop_glide(&mut self) {
         self.momentum = None;
     }

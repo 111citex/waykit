@@ -7426,6 +7426,10 @@ impl Window {
         if !self.touch_prediction_enabled {
             event.predicted_position = None;
         }
+        // Those that only watch the finger can't keep it from the gestures.
+        self.dispatch_mouse_event(&event, cx);
+        cx.propagate_event = true;
+        self.default_prevented = false;
         let recognized_gestures = self.touch_gestures.handle_event(&event);
         if event.phase == crate::TouchPhase::Started
             && let Some(touch_drag) = self.touch_gestures.offer_touch_drag(event.id)

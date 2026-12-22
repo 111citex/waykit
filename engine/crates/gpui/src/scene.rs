@@ -1668,6 +1668,19 @@ pub struct PolychromeSprite {
     pub tile: AtlasTile,
 }
 
+impl PolychromeSprite {
+    /// Whether it's a picture as most are: in its own colors, with plain corners, and cut by
+    /// nothing but a rectangle.
+    pub fn is_light(&self) -> bool {
+        let none = ScaledPixels(0.);
+        let is_round = |corners: &Corners<ScaledPixels>| [corners.top_left, corners.top_right, corners.bottom_right, corners.bottom_left].iter().any(|radius| *radius != none);
+        self.grayscale == ShaderBool::from(false)
+            && (self.corner_smoothing == 0. || !is_round(&self.corner_radii))
+            && self.content_mask.fade_out == Edges::default()
+            && self.content_mask.clips.iter().all(|clip| !is_round(&clip.corner_radii))
+    }
+}
+
 impl From<PolychromeSprite> for Primitive {
     fn from(sprite: PolychromeSprite) -> Self {
         Primitive::PolychromeSprite(sprite)

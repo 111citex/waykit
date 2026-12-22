@@ -1,4 +1,5 @@
 use gpui::{Bounds, Corners, ScaledPixels, point, size};
+use smallvec::SmallVec;
 use gpui_render::shaders::interface as shader_interface;
 use gpui_render::{
     blur::{
@@ -20,6 +21,75 @@ pub(super) struct FrameUniformRequirements {
 
 const _: () = assert!(std::mem::size_of::<BlurUniforms>() == 528);
 
+/// Glass that only has to be drawn.
+pub(super) struct PreparedGlass {
+    bind_group: wgpu::BindGroup,
+    /// Whether each has one shape alone, and where its settings are.
+    parts: SmallVec<[(bool, u32); 8]>,
+}
+
+/// How often what's behind is read for a pixel where the glass bends. Phones' pixels are too small
+/// for more to show.
+const GLASS_TAPS: f32 = if cfg!(target_os = "android") { 4.0 } else { 8.0 };
+
+/// The most parts one glass is cut into. More would be no faster.
+pub(super) const MOST_GLASS_PARTS: usize = 48;
+
+/// Cuts glass into rectangles that each have only the shapes that matter there. Most have one,
+/// which is drawn far faster, and what's empty isn't drawn at all.
+fn glass_parts(bounds: Bounds<ScaledPixels>, glass: &gpui::ScaledGlass) -> Vec<(Bounds<ScaledPixels>, gpui::ScaledGlass)> {
+    let count = glass.look[3] as usize;
+    let (width, height) = (bounds.size.width.0, bounds.size.height.0);
+    // Shapes flow into each other up to the melt apart, and the shadow goes about as far.
+    let reach = glass.lens[3].max(34.0 * glass.corners[0][2]);
+    let around: Vec<[f32; 4]> = glass.shapes[..count]
+        .iter()
+        .map(|[x, y, w, h]| [(x - reach).floor().max(0.0), (y - reach).floor().max(0.0), (x + w + reach).ceil().min(width), (y + h + reach).ceil().min(height)])
+        .collect();
+    let lines = |low: usize, high: usize| {
+        let mut lines: Vec<f32> = around.iter().flat_map(|part| [part[low], part[high]]).collect();
+        lines.sort_by(f32::total_cmp);
+        lines.dedup();
+        lines
+    };
+    let (across, down) = (lines(0, 2), lines(1, 3));
+    let mut parts: Vec<([f32; 4], u32)> = Vec::new();
+    for rows in down.windows(2) {
+        let row = parts.len();
+        for columns in across.windows(2) {
+            let here = (0..count).filter(|at| around[*at][0] <= columns[0] && around[*at][2] >= columns[1] && around[*at][1] <= rows[0] && around[*at][3] >= rows[1]).fold(0, |all, at| all | 1 << at);
+            match parts[row..].last_mut() {
+                // Goes on from the one beside it.
+                Some((part, shapes)) if *shapes == here && part[2] == columns[0] => part[2] = columns[1],
+                _ if here != 0 => parts.push(([columns[0], rows[0], columns[1], rows[1]], here)),
+                _ => {}
+            }
+        }
+    }
+    let all = (1u32 << count) - 1;
+    if parts.len() > MOST_GLASS_PARTS {
+        parts = vec![([0.0, 0.0, width, height], all)];
+    }
+    parts
+        .into_iter()
+        .map(|([left, top, right, bottom], shapes)| {
+            let mut own = *glass;
+            let mut to = 0;
+            for at in (0..count).filter(|at| shapes & 1 << at != 0) {
+                (own.shapes[to], own.corners[to]) = (glass.shapes[at], glass.corners[at]);
+                to += 1;
+            }
+            own.look[3] = to as f32;
+            // Where the shapes are measured from, which is no longer where the part begins.
+            own.corners[0][3] = bounds.origin.x.0;
+            own.corners[1][3] = bounds.origin.y.0;
+            own.corners[1][2] = GLASS_TAPS;
+            let part = Bounds::new(point(bounds.origin.x + ScaledPixels(left), bounds.origin.y + ScaledPixels(top)), size(ScaledPixels(right - left), ScaledPixels(bottom - top)));
+            (part, own)
+        })
+        .collect()
+}
+
 /// Whether glass blurs so little that it's better not to: blurring starts from half as many
 /// pixels, which shows more than this does.
 pub(super) fn is_sharp(blur_radius: f32) -> bool {
@@ -27,33 +97,77 @@ pub(super) fn is_sharp(blur_radius: f32) -> bool {
 }
 
 impl WgpuRenderer {
-    /// Draws glass from a copy of what's behind it, as it can't read what it's drawn on.
-    fn draw_sharp_glass(
+    /// Gets everything ready to draw a filter: what it's drawn from is blurred or copied. The
+    /// drawing itself is left for a pass that goes on after it, as starting one more is what costs
+    /// phones the most.
+    pub(super) fn prepare_glass(
         &self,
         encoder: &mut wgpu::CommandEncoder,
         source: &wgpu::TextureView,
-        target: &wgpu::TextureView,
-        parameters: FilterCompositeParameters,
-        full_size: [f32; 2],
-    ) {
-        let Some(copy) = self.resources().backdrop_snapshot_view.clone() else { return };
-        // It may be that copy already.
-        if *source != copy {
-            let plain = FilterCompositeParameters {
-                content_mask: parameters.bounds,
-                clips: Default::default(),
-                corner_radii: Corners::default(),
-                corner_smoothing: 0.0,
-                blur_radius: 0.0,
-                opacity: 1.0,
-                clip: FilterCompositeClip::ContentShape,
-                glass: None,
-                ..parameters
-            };
-            drop(begin_color_render_pass(encoder, "clear_glass_backdrop", &copy, wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT)));
-            self.composite_texture(encoder, source, &copy, plain, full_size);
+        parameters: &FilterCompositeParameters,
+    ) -> Option<PreparedGlass> {
+        let glass = parameters.glass.as_ref()?;
+        let full_size = [self.target.width() as f32, self.target.height() as f32];
+        let from = if is_sharp(parameters.blur_radius) {
+            let copy = self.resources().backdrop_snapshot_view.clone()?;
+            // It may be that copy already.
+            if *source != copy {
+                self.copy_part(encoder, source, &copy, parameters.bounds);
+            }
+            (copy, full_size)
+        } else {
+            self.blurred(encoder, source, parameters)?
+        };
+        let resources = self.resources();
+        let is_cut = parameters.opacity < 1.0 || parameters.clips != <[gpui::RoundedClip<ScaledPixels>; 2]>::default();
+        let parts = glass_parts(parameters.bounds, glass)
+            .into_iter()
+            .map(|(bounds, glass)| {
+                let is_single = glass.look[3] == 1.0 && !is_cut;
+                let uniforms = BlurUniforms::composite(
+                    bounds,
+                    parameters.content_mask,
+                    parameters.corner_radii,
+                    0.0,
+                    parameters.opacity,
+                    parameters.clip,
+                    from.1,
+                    full_size,
+                )
+                .with_clips(parameters.clips)
+                .with_glass(&glass);
+                (is_single, resources.filter_uniforms.write(&uniforms))
+            })
+            .collect();
+        Some(PreparedGlass { bind_group: resources.blur_bind_group(&from.0), parts })
+    }
+
+    pub(super) fn draw_glass(&self, pass: &mut wgpu::RenderPass<'_>, glass: &PreparedGlass) {
+        let pipelines = &self.resources().pipelines;
+        for (is_single, uniform_offset) in &glass.parts {
+            let pipeline = if *is_single { &pipelines.single_glass } else { &pipelines.liquid_glass };
+            pass.set_pipeline(pipeline);
+            pass.set_bind_group(shader_interface::DATA_BIND_GROUP, &glass.bind_group, &[*uniform_offset]);
+            pass.draw(0..pipeline.fixed_vertex_count(), 0..1);
         }
-        self.composite_texture(encoder, &copy, target, parameters, full_size);
+    }
+
+    /// Copies what glass at `bounds` can show, without a pass.
+    fn copy_part(&self, encoder: &mut wgpu::CommandEncoder, source: &wgpu::TextureView, to: &wgpu::TextureView, bounds: Bounds<ScaledPixels>) {
+        let (width, height) = (self.target.width(), self.target.height());
+        let start = |at: f32, most: u32| (at.floor().max(0.0) as u32).min(most);
+        let end = |at: f32, most: u32| (at.ceil().max(0.0) as u32).min(most);
+        let (x, y) = (start(bounds.origin.x.0, width), start(bounds.origin.y.0, height));
+        let size = wgpu::Extent3d {
+            width: end(bounds.origin.x.0 + bounds.size.width.0, width) - x,
+            height: end(bounds.origin.y.0 + bounds.size.height.0, height) - y,
+            depth_or_array_layers: 1,
+        };
+        if size.width == 0 || size.height == 0 {
+            return;
+        }
+        let part = |texture| wgpu::TexelCopyTextureInfo { texture, mip_level: 0, origin: wgpu::Origin3d { x, y, z: 0 }, aspect: wgpu::TextureAspect::All };
+        encoder.copy_texture_to_texture(part(source.texture()), part(to.texture()), size);
     }
 
     fn draw_filter_pass(
@@ -105,16 +219,24 @@ impl WgpuRenderer {
 
         let full_size = [self.target.width() as f32, self.target.height() as f32];
 
-        if parameters.glass.is_some() && is_sharp(parameters.blur_radius) {
-            self.draw_sharp_glass(encoder, source, target, parameters, full_size);
-            return;
-        }
-
-        let Some(kernel) = BlurKernel::for_radius(parameters.blur_radius) else {
+        if BlurKernel::for_radius(parameters.blur_radius).is_none() {
             self.composite_texture(encoder, source, target, parameters, full_size);
 
             return;
-        };
+        }
+        if let Some((blurred, size)) = self.blurred(encoder, source, &parameters) {
+            self.composite_texture(encoder, &blurred, target, parameters, size);
+        }
+    }
+
+    /// What's in `source` around the bounds, blurred, and that texture's size.
+    fn blurred(
+        &self,
+        encoder: &mut wgpu::CommandEncoder,
+        source: &wgpu::TextureView,
+        parameters: &FilterCompositeParameters,
+    ) -> Option<(wgpu::TextureView, [f32; 2])> {
+        let kernel = BlurKernel::for_radius(parameters.blur_radius)?;
         let full_width = self.target.width();
         let full_height = self.target.height();
         let blur_size = [
@@ -129,7 +251,7 @@ impl WgpuRenderer {
             full_height,
         );
         if scissor.is_empty() {
-            return;
+            return None;
         }
 
         let (horizontal_target, vertical_target) = {
@@ -139,7 +261,7 @@ impl WgpuRenderer {
                 resources.blur_pong_view.as_ref(),
             ) {
                 (Some(horizontal), Some(vertical)) => (horizontal.clone(), vertical.clone()),
-                _ => return,
+                _ => return None,
             }
         };
 
@@ -174,7 +296,7 @@ impl WgpuRenderer {
             Some(scissor),
         );
 
-        self.composite_texture(encoder, &horizontal_target, target, parameters, blur_size);
+        Some((horizontal_target, blur_size))
     }
 
     fn composite_texture(
@@ -204,14 +326,8 @@ impl WgpuRenderer {
             [self.target.width() as f32, self.target.height() as f32],
         )
         .with_clips(parameters.clips);
-        let uniforms = match &parameters.glass {
-            Some(glass) => uniforms.with_glass(glass),
-            None => uniforms,
-        };
         let resources = self.resources();
-        let pipeline = if parameters.glass.is_some() {
-            &resources.pipelines.liquid_glass
-        } else if uniforms.corner_smoothing > 0.0 {
+        let pipeline = if uniforms.corner_smoothing > 0.0 {
             &resources.pipelines.smoothed_blur_composite
         } else {
             &resources.pipelines.blur_composite

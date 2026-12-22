@@ -122,6 +122,7 @@ define_pipelines! {
     BLUR_DOWNSAMPLE: "blur_downsample", vertex_blur_fullscreen, fragment_blur_downsample, TriangleList, Blur, FullscreenTriangle;
     BLUR: "blur", vertex_blur_fullscreen, fragment_blur, TriangleList, Blur, FullscreenTriangle;
     BLUR_COMPOSITE: "blur_composite", vertex_blur_composite, fragment_blur_composite, TriangleStrip, Blur, Rectangle;
+    SINGLE_GLASS: "single_glass", vertex_single_glass, fragment_single_glass, TriangleStrip, Blur, Rectangle;
     LIQUID_GLASS: "liquid_glass", vertex_blur_composite, fragment_liquid_glass, TriangleStrip, Blur, Rectangle;
     SMOOTHED_BLUR_COMPOSITE: "smoothed_blur_composite", vertex_smoothed_blur_composite, fragment_smoothed_blur_composite, TriangleStrip, Blur, Rectangle;
 }

@@ -1,7 +1,7 @@
 use super::{
     WgpuRenderer, begin_color_render_pass,
     buffers::{InstanceTransport, InstanceUpload},
-    filters::{FILTER_UNIFORMS_PER_COMPOSITE, FrameUniformRequirements, is_sharp},
+    filters::{FILTER_UNIFORMS_PER_COMPOSITE, FrameUniformRequirements, MOST_GLASS_PARTS, is_sharp},
     path_types,
 };
 use gpui::{
@@ -321,7 +321,8 @@ impl FrameRequirements {
             storage_bytes,
             instance_batches,
             uniforms: FrameUniformRequirements {
-                filter_count: FILTER_UNIFORMS_PER_COMPOSITE
+                filter_count: (MOST_GLASS_PARTS * scene.backdrop_filters.iter().filter(|filter| filter.glass.is_some()).count()) as u64
+                    + FILTER_UNIFORMS_PER_COMPOSITE
                     * (planned.backdrop_filter_count + planned.isolated_filter_count) as u64
                     + u64::from(planned.uses_offscreen_target)
                     + if planned.isolated_target_count > 0 {
@@ -443,6 +444,7 @@ impl<'a> FrameEncoder<'a> {
                 }
                 RenderCommand::Batch(PrimitiveBatch::BackdropFilters(range)) => {
                     drop(pass);
+                    let mut glasses = Vec::new();
                     for filter in &self.scene.backdrop_filters[range.clone()] {
                         let snapshot = self.targets.inherits_backdrop().then(|| {
                             self.renderer.snapshot_backdrop(
@@ -451,11 +453,7 @@ impl<'a> FrameEncoder<'a> {
                             )
                         });
                         let source = snapshot.as_ref().unwrap_or_else(|| self.targets.current());
-                        self.renderer.blur_and_composite(
-                            &mut self.encoder,
-                            source,
-                            self.targets.current(),
-                            FilterCompositeParameters {
+                        let parameters = FilterCompositeParameters {
                                 bounds: filter.bounds,
                                 content_mask: filter.content_mask.bounds,
                                 clips: filter.content_mask.clips,
@@ -465,8 +463,17 @@ impl<'a> FrameEncoder<'a> {
                                 opacity: filter.opacity,
                                 clip: FilterCompositeClip::RoundedBounds,
                                 glass: filter.glass.as_deref().copied(),
-                            },
-                        );
+                        };
+                        // Glass is drawn by the pass that goes on, or by one before the next filter.
+                        if let Some(glass) = glasses.pop() {
+                            let mut pass = begin_scene_render_pass(self.renderer, &mut self.encoder, "glass", self.targets.current(), wgpu::LoadOp::Load);
+                            self.renderer.draw_glass(&mut pass, &glass);
+                        }
+                        if parameters.glass.is_some() {
+                            glasses.extend(self.renderer.prepare_glass(&mut self.encoder, source, &parameters));
+                        } else {
+                            self.renderer.blur_and_composite(&mut self.encoder, source, self.targets.current(), parameters);
+                        }
                     }
                     pass = begin_scene_render_pass(
                         self.renderer,
@@ -475,6 +482,9 @@ impl<'a> FrameEncoder<'a> {
                         self.targets.current(),
                         wgpu::LoadOp::Load,
                     );
+                    if let Some(glass) = glasses.pop() {
+                        self.renderer.draw_glass(&mut pass, &glass);
+                    }
                 }
                 RenderCommand::Batch(PrimitiveBatch::FilterBoundary(_)) => {
                     unreachable!("filter boundaries must be compiled into render commands")

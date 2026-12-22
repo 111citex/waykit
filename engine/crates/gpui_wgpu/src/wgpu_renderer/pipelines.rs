@@ -443,7 +443,7 @@ impl WgpuPipelines {
                     target,
                     samples,
                     module,
-                    cache.as_ref(),
+                    cache.as_ref().map(|(cache, _)| cache),
                 );
                 log::debug!("compiled {} in {:?}", specification.label, start.elapsed());
                 made
@@ -549,8 +549,8 @@ impl WgpuPipelines {
                 smoothed_blur_composite: smoothed_blur_composite.join().expect("a pipeline compiles"),
             }
         });
-        if let Some(cache) = &cache {
-            keep_pipelines(cache);
+        if let Some((cache, before)) = &cache {
+            keep_pipelines(cache, *before);
         }
         made
     }
@@ -612,30 +612,55 @@ fn generated_bind_group_layout(
 static KEPT_PIPELINES: std::sync::OnceLock<std::path::PathBuf> = std::sync::OnceLock::new();
 
 /// Keeps compiled pipelines in `file` from one start to the next. Call it before opening a window.
+/// On Linux it's only needed for another place than the usual one.
 pub fn keep_pipelines_in(file: std::path::PathBuf) {
     KEPT_PIPELINES.set(file).ok();
 }
 
-fn kept_pipelines(device: &wgpu::Device) -> Option<wgpu::PipelineCache> {
+/// Where compiled pipelines are kept. On Linux all apps with the same shaders share them, so once
+/// one of them was open, the others start fast, too. Compiling takes seconds, and drivers keep
+/// what they compiled for each program apart, and only until something else needs the room.
+fn kept_file() -> Option<std::path::PathBuf> {
+    if let Some(file) = KEPT_PIPELINES.get() {
+        return Some(file.clone());
+    }
+    if !cfg!(target_os = "linux") || cfg!(test) {
+        return None;
+    }
+    use std::hash::{Hash, Hasher};
+    let absolute = |name: &str| std::env::var_os(name).map(std::path::PathBuf::from).filter(|path| path.is_absolute());
+    let folder = absolute("XDG_CACHE_HOME").or_else(|| Some(absolute("HOME")?.join(".cache")))?.join("waykit");
+    // Other shaders are kept apart, or apps of two versions would throw out each other's.
+    let mut shaders = std::hash::DefaultHasher::new();
+    (BASE_WGSL, SUBPIXEL_DUAL_SOURCE_WGSL).hash(&mut shaders);
+    Some(folder.join(format!("pipelines-{:016x}", shaders.finish())))
+}
+
+/// The cache, and how much was in it.
+fn kept_pipelines(device: &wgpu::Device) -> Option<(wgpu::PipelineCache, usize)> {
     if !device.features().contains(wgpu::Features::PIPELINE_CACHE) {
         return None;
     }
-    let data = std::fs::read(KEPT_PIPELINES.get()?).ok();
-    log::info!("compiled pipelines kept from before: {} bytes", data.as_ref().map_or(0, Vec::len));
-    // SAFETY: the file is the app's own, written by `keep_pipelines` from `get_data`; wgpu checks
+    let data = std::fs::read(kept_file()?).ok();
+    let length = data.as_ref().map_or(0, Vec::len);
+    log::info!("compiled pipelines kept from before: {length} bytes");
+    // SAFETY: the file is this user's own, written by `keep_pipelines` from `get_data`; wgpu checks
     // that it's from this graphics chip and driver, and starts empty otherwise.
-    Some(unsafe {
-        device.create_pipeline_cache(&wgpu::PipelineCacheDescriptor { label: Some("gpui_pipelines"), data: data.as_deref(), fallback: true })
-    })
+    let cache = unsafe { device.create_pipeline_cache(&wgpu::PipelineCacheDescriptor { label: Some("gpui_pipelines"), data: data.as_deref(), fallback: true }) };
+    Some((cache, length))
 }
 
-fn keep_pipelines(cache: &wgpu::PipelineCache) {
-    if let (Some(file), Some(data)) = (KEPT_PIPELINES.get(), cache.get_data()) {
-        let part = file.with_extension("part");
-        // Whole or not at all.
-        if std::fs::write(&part, data).and_then(|()| std::fs::rename(&part, file)).is_err() {
-            log::warn!("compiled pipelines couldn't be kept");
-        }
+fn keep_pipelines(cache: &wgpu::PipelineCache, before: usize) {
+    let (Some(file), Some(data)) = (kept_file(), cache.get_data()) else { return };
+    if data.len() == before {
+        return;
+    }
+    // Whole or not at all, also with several apps starting at once.
+    let part = file.with_extension(format!("part{}", std::process::id()));
+    let kept = file.parent().map_or(Ok(()), std::fs::create_dir_all).and_then(|()| std::fs::write(&part, data)).and_then(|()| std::fs::rename(&part, &file));
+    if let Err(error) = kept {
+        std::fs::remove_file(&part).ok();
+        log::warn!("compiled pipelines couldn't be kept: {error}");
     }
 }
 

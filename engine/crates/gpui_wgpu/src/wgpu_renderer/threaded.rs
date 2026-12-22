@@ -4,7 +4,7 @@
 use std::{
     sync::{
         Arc,
-        atomic::{AtomicBool, AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering},
     },
     thread::JoinHandle,
     time::{Duration, Instant},
@@ -14,7 +14,7 @@ use gpui::{DevicePixels, GpuSpecs, Scene, Size};
 use parking_lot::Mutex;
 use raw_window_handle::{HasDisplayHandle, HasWindowHandle};
 
-use super::{GpuContext, WgpuRenderer, WgpuSurfaceConfig};
+use super::{GlassQuality, GpuContext, WgpuRenderer, WgpuSurfaceConfig};
 use crate::{
     CompositorGpuHint, WgpuAtlas, WgpuContextHandle, WgpuDeviceRequirements,
     frame_mailbox::FrameMailbox, wgpu_atlas::AtlasFrame,
@@ -61,6 +61,11 @@ struct Shared {
     wake_when_finished: AtomicBool,
     redraw_wanted: AtomicBool,
     atlas_reset_wanted: AtomicBool,
+    /// How well glass is drawn: see [`GlassQuality::at`].
+    glass_level: AtomicU8,
+    drew_glass: AtomicBool,
+    /// When frames went to the display, and how long drawing them took.
+    shown: Mutex<Vec<(Instant, Duration)>>,
 }
 
 impl Shared {
@@ -198,7 +203,18 @@ impl ThreadedRenderer {
                         let mut composed = Scene::default();
                         render_thread(&shared, &mailbox, &wake, pacer.as_mut(), |frame| {
                             let mut renderer = renderer.lock();
+                            let started = Instant::now();
+                            renderer.set_glass_quality(GlassQuality::at(shared.glass_level.load(Ordering::Acquire)));
                             let presented = renderer.draw_packet(frame, &mut composed, &shared);
+                            if renderer.take_drew_glass() {
+                                shared.drew_glass.store(true, Ordering::Release);
+                            }
+                            let mut shown = shared.shown.lock();
+                            // Only for those that ask.
+                            if presented && shown.len() < 64 {
+                                shown.push((Instant::now(), started.elapsed()));
+                            }
+                            drop(shown);
                             (presented, renderer.needs_redraw())
                         })
                     })?,
@@ -338,6 +354,38 @@ impl ThreadedRenderer {
     pub fn update_drawable_size(&mut self, size: Size<DevicePixels>) {
         self.invalidate_frames();
         self.renderer.lock().update_drawable_size(size);
+    }
+
+    /// Whether a frame waits for the render thread to begin with it. Until then, another one would
+    /// only take its place.
+    pub fn has_waiting_frame(&self) -> bool {
+        self.mailbox.has_pending()
+    }
+
+    /// When frames went to the display since this was last asked, and how long each took to draw.
+    pub fn take_shown(&self) -> Vec<(Instant, Duration)> {
+        std::mem::take(&mut *self.shared.shown.lock())
+    }
+
+    /// How well glass is drawn from the next frame on: see [`GlassQuality::at`].
+    pub fn set_glass_level(&self, level: u8) {
+        self.shared.glass_level.store(level, Ordering::Release);
+    }
+
+    /// Whether glass was drawn since this was last asked.
+    pub fn take_drew_glass(&self) -> bool {
+        self.shared.drew_glass.swap(false, Ordering::AcqRel)
+    }
+
+    /// Lets go of a surface that's about to be gone. Waits for a frame that's being drawn on it.
+    pub fn unconfigure_surface(&self) {
+        self.discard_frames();
+        self.renderer.lock().unconfigure_surface();
+    }
+
+    pub fn replace_surface<W: HasWindowHandle>(&self, window: &W, config: WgpuSurfaceConfig, instance: &wgpu::Instance) -> anyhow::Result<()> {
+        self.invalidate_frames();
+        self.renderer.lock().replace_surface(window, config, instance)
     }
 
     pub fn update_transparency(&mut self, transparent: bool) {

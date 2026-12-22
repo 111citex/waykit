@@ -352,7 +352,7 @@ impl WgpuRenderer {
         let blur_height = downsampled_dimension(height);
         let resources = self.resources_mut();
 
-        if resources.scene_color_texture.is_none() {
+        if requirements.uses_offscreen_target && resources.scene_color_texture.is_none() {
             let (texture, view) = sampled_render_texture(&resources.device, format, width, height);
             resources.scene_color_texture = Some(texture);
             resources.scene_color_view = Some(view);

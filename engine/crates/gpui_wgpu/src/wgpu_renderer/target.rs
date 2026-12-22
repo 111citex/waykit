@@ -65,6 +65,14 @@ impl RenderTarget {
                     wgpu::PresentMode::Fifo,
                 )
             };
+        // On phones glass reads the display's own picture: drawing everything apart first, to read
+        // that, takes a good part of a frame.
+        let readable = wgpu::TextureUsages::COPY_SRC | wgpu::TextureUsages::TEXTURE_BINDING;
+        let extra_usage = match surface {
+            Some(surface) if cfg!(target_os = "android") => surface.get_capabilities(adapter).usages & readable,
+            _ => wgpu::TextureUsages::empty(),
+        };
+        log::info!("the surface can also be used for {extra_usage:?}");
         let maximum_dimension = device.limits().max_texture_dimension_2d;
         let (width, height) = clamped_size(requested.size, maximum_dimension);
         let alpha_mode = if requested.transparent {
@@ -74,7 +82,7 @@ impl RenderTarget {
         };
         Ok(Self {
             config: wgpu::SurfaceConfiguration {
-                usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+                usage: wgpu::TextureUsages::RENDER_ATTACHMENT | extra_usage,
                 format,
                 width,
                 height,

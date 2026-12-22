@@ -131,7 +131,7 @@ impl WgpuRenderer {
         };
         let uniforms = BlurUniforms::copy([size[0] as f32, size[1] as f32]).with_glass(glass);
         // It reads nothing: the glass's own backdrop is only there to have something bound.
-        let nothing = resources.backdrop_snapshot_view.as_ref().or(resources.scene_color_view.as_ref())?.clone();
+        let nothing = super::glass::map_texture(&resources.device, [1, 1]);
         self.draw_filter_pass(encoder, "glass_map", &resources.pipelines.glass_map, &map, &nothing, uniforms, wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT), None);
         Some(map)
     }

@@ -71,6 +71,14 @@ impl PreparedTargets {
             let transport = renderer.resources().instances.transport();
             FrameRequirements::for_scene(scene, transport)
         };
+        // Glass can look at the display's own picture, where that may be read. Everything else
+        // that needs what's behind it is drawn apart, and then onto the display.
+        let is_direct = frame_view.texture().usage().contains(wgpu::TextureUsages::COPY_SRC | wgpu::TextureUsages::TEXTURE_BINDING)
+            && requirements.planned.isolated_target_count == 0
+            && scene.backdrop_filters.iter().all(|filter| filter.glass.is_some());
+        let mut requirements = requirements;
+        let uses_filters = requirements.planned.uses_offscreen_target;
+        requirements.planned.uses_offscreen_target &= !is_direct;
         let device = renderer.resources().device.clone();
         let resources = renderer.resources_mut();
         if !resources.instances.ensure_capacity(
@@ -96,7 +104,7 @@ impl PreparedTargets {
         if requirements.planned.uses_path_target {
             renderer.ensure_path_textures();
         }
-        if requirements.planned.uses_offscreen_target {
+        if uses_filters {
             let has_sharp_glass = scene.backdrop_filters.iter().any(|filter| filter.glass.is_some() && is_sharp(filter.max_blur_radius()));
             renderer.ensure_filter_textures(&requirements.planned, has_sharp_glass);
         }

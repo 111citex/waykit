@@ -6257,6 +6257,22 @@ impl Window {
         frame_index: usize,
         grayscale: bool,
     ) -> Result<()> {
+        self.paint_see_through_image(bounds, image_bounds, corner_radii, corner_smoothing, data, frame_index, grayscale, 1.0)
+    }
+
+    /// The same, as much see-through as `opacity` says. Unlike an element's own opacity it needs
+    /// no layer.
+    pub fn paint_see_through_image(
+        &mut self,
+        bounds: Bounds<Pixels>,
+        image_bounds: Bounds<Pixels>,
+        corner_radii: Corners<Pixels>,
+        corner_smoothing: f32,
+        data: Arc<RenderImage>,
+        frame_index: usize,
+        grayscale: bool,
+        opacity: f32,
+    ) -> Result<()> {
         self.invalidator.debug_assert_paint();
 
         let visible_bounds = bounds.intersect(&image_bounds);
@@ -6292,6 +6308,7 @@ impl Window {
             corner_smoothing,
             tile,
             grayscale,
+            opacity,
         );
         Ok(())
     }
@@ -6324,6 +6341,7 @@ impl Window {
                 corner_smoothing,
                 tile,
                 false,
+                1.0,
             );
         }
     }
@@ -6342,6 +6360,7 @@ impl Window {
         corner_smoothing: f32,
         tile: AtlasTile,
         grayscale: bool,
+        opacity: f32,
     ) {
         let visible_bounds_snapped = self.snap_bounds(visible_bounds);
 
@@ -6398,7 +6417,7 @@ impl Window {
             content_mask,
             corner_radii,
             tile: sub_tile,
-            opacity: 1.0,
+            opacity: opacity.clamp(0.0, 1.0),
         });
     }
 

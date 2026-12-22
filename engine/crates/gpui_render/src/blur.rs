@@ -6,7 +6,7 @@ pub use crate::shaders::{
     },
 };
 use gpui::{Bounds, Corners, ScaledPixels};
-use wgsl_rs::std::vec2f;
+use wgsl_rs::std::{vec2f, vec4f};
 
 pub const DOWNSAMPLE_FACTOR: u32 = 2;
 
@@ -40,6 +40,7 @@ pub struct FilterCompositeParameters {
     pub blur_radius: f32,
     pub opacity: f32,
     pub clip: FilterCompositeClip,
+    pub glass: Option<gpui::ScaledGlass>,
 }
 
 #[derive(Clone, Copy)]
@@ -100,6 +101,17 @@ impl BlurUniforms {
     /// Cuts what's composited at round corners, too.
     pub fn with_clips(mut self, clips: [gpui::RoundedClip<ScaledPixels>; 2]) -> Self {
         [self.clip0, self.clip1] = clips.map(Into::into);
+        self
+    }
+
+    pub fn with_glass(mut self, glass: &gpui::ScaledGlass) -> Self {
+        let vector = |[x, y, z, w]: [f32; 4]| vec4f(x, y, z, w);
+        self.glass_lens = vector(glass.lens);
+        self.glass_look = vector(glass.look);
+        self.glass_tint = vector(glass.tint);
+        self.glass_touch = vector(glass.touch);
+        self.glass_shapes = glass.shapes.map(vector);
+        self.glass_corners = glass.corners.map(vector);
         self
     }
 
@@ -238,6 +250,12 @@ fn empty_uniforms(downsample_mode: DownsampleMode) -> BlurUniforms {
         padding2: 0,
         clip0: gpui::RoundedClip::default().into(),
         clip1: gpui::RoundedClip::default().into(),
+        glass_lens: vec4f(0.0, 1.0, 0.0, 0.0),
+        glass_look: vec4f(0.0, 1.0, 0.0, 0.0),
+        glass_tint: vec4f(0.0, 0.0, 0.0, 0.0),
+        glass_touch: vec4f(0.0, 0.0, 1.0, 0.0),
+        glass_shapes: [vec4f(0.0, 0.0, 0.0, 0.0); 8],
+        glass_corners: [vec4f(0.0, 0.0, 1.0, 0.0); 8],
     }
 }
 

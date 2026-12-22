@@ -18,9 +18,44 @@ pub(super) struct FrameUniformRequirements {
     pub(super) surface_count: u64,
 }
 
-const _: () = assert!(std::mem::size_of::<BlurUniforms>() == 208);
+const _: () = assert!(std::mem::size_of::<BlurUniforms>() == 528);
+
+/// Whether glass blurs so little that it's better not to: blurring starts from half as many
+/// pixels, which shows more than this does.
+pub(super) fn is_sharp(blur_radius: f32) -> bool {
+    blur_radius < 2.5
+}
 
 impl WgpuRenderer {
+    /// Draws glass from a copy of what's behind it, as it can't read what it's drawn on.
+    fn draw_sharp_glass(
+        &self,
+        encoder: &mut wgpu::CommandEncoder,
+        source: &wgpu::TextureView,
+        target: &wgpu::TextureView,
+        parameters: FilterCompositeParameters,
+        full_size: [f32; 2],
+    ) {
+        let Some(copy) = self.resources().backdrop_snapshot_view.clone() else { return };
+        // It may be that copy already.
+        if *source != copy {
+            let plain = FilterCompositeParameters {
+                content_mask: parameters.bounds,
+                clips: Default::default(),
+                corner_radii: Corners::default(),
+                corner_smoothing: 0.0,
+                blur_radius: 0.0,
+                opacity: 1.0,
+                clip: FilterCompositeClip::ContentShape,
+                glass: None,
+                ..parameters
+            };
+            drop(begin_color_render_pass(encoder, "clear_glass_backdrop", &copy, wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT)));
+            self.composite_texture(encoder, source, &copy, plain, full_size);
+        }
+        self.composite_texture(encoder, &copy, target, parameters, full_size);
+    }
+
     fn draw_filter_pass(
         &self,
         encoder: &mut wgpu::CommandEncoder,
@@ -69,6 +104,11 @@ impl WgpuRenderer {
         }
 
         let full_size = [self.target.width() as f32, self.target.height() as f32];
+
+        if parameters.glass.is_some() && is_sharp(parameters.blur_radius) {
+            self.draw_sharp_glass(encoder, source, target, parameters, full_size);
+            return;
+        }
 
         let Some(kernel) = BlurKernel::for_radius(parameters.blur_radius) else {
             self.composite_texture(encoder, source, target, parameters, full_size);
@@ -164,8 +204,14 @@ impl WgpuRenderer {
             [self.target.width() as f32, self.target.height() as f32],
         )
         .with_clips(parameters.clips);
+        let uniforms = match &parameters.glass {
+            Some(glass) => uniforms.with_glass(glass),
+            None => uniforms,
+        };
         let resources = self.resources();
-        let pipeline = if uniforms.corner_smoothing > 0.0 {
+        let pipeline = if parameters.glass.is_some() {
+            &resources.pipelines.liquid_glass
+        } else if uniforms.corner_smoothing > 0.0 {
             &resources.pipelines.smoothed_blur_composite
         } else {
             &resources.pipelines.blur_composite
@@ -220,6 +266,7 @@ impl WgpuRenderer {
                     blur_radius: 0.0,
                     opacity: 1.0,
                     clip: FilterCompositeClip::ContentShape,
+                    glass: None,
                 },
                 full_size,
             );

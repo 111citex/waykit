@@ -305,7 +305,7 @@ impl WgpuRenderer {
         }
     }
 
-    pub(super) fn ensure_filter_textures(&mut self, requirements: &ScenePlanRequirements) {
+    pub(super) fn ensure_filter_textures(&mut self, requirements: &ScenePlanRequirements, has_sharp_glass: bool) {
         let format = self.target.format();
         let width = self.target.width();
         let height = self.target.height();
@@ -330,8 +330,8 @@ impl WgpuRenderer {
             resources.blur_pong_view = Some(view);
         }
 
-        if requirements.backdrop_filter_count > 0
-            && requirements.isolated_target_count > 0
+        if (has_sharp_glass
+            || (requirements.backdrop_filter_count > 0 && requirements.isolated_target_count > 0))
             && resources.backdrop_snapshot_texture.is_none()
         {
             let (texture, view) = sampled_render_texture(&resources.device, format, width, height);

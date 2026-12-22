@@ -29,6 +29,7 @@ mod platform_scheduler;
 pub(crate) use platform_scheduler::PlatformScheduler;
 mod geometry;
 mod gestures;
+mod glass;
 #[cfg(target_os = "linux")]
 mod gpu_video_frame;
 mod global;
@@ -120,6 +121,7 @@ pub use elements::*;
 pub use executor::*;
 pub use geometry::*;
 pub use gestures::*;
+pub use glass::*;
 pub use global::*;
 pub use gpui_macros::{
     AppContext, InteractiveElement, IntoElement, ParentElement, Render, StatefulInteractiveElement,

@@ -81,6 +81,7 @@ pub(super) struct WgpuPipelines {
     pub(super) blur_downsample: WgpuRenderPipeline,
     pub(super) blur: WgpuRenderPipeline,
     pub(super) blur_composite: WgpuRenderPipeline,
+    pub(super) liquid_glass: WgpuRenderPipeline,
     pub(super) smoothed_blur_composite: WgpuRenderPipeline,
 }
 
@@ -496,6 +497,7 @@ impl WgpuPipelines {
                 &shader_module,
             ));
             let blur = scope.spawn(|| create(shader::BLUR, &overwrite_target, 1, &shader_module));
+            let liquid_glass = scope.spawn(|| create(shader::LIQUID_GLASS, &composite_target, 1, &shader_module));
             let blur_composite = scope.spawn(|| create(shader::BLUR_COMPOSITE, &composite_target, 1, &shader_module));
             let smoothed_blur_composite = scope.spawn(|| create(
                 shader::SMOOTHED_BLUR_COMPOSITE,
@@ -523,6 +525,7 @@ impl WgpuPipelines {
                 surfaces: surfaces.join().expect("a pipeline compiles"),
                 blur_downsample: blur_downsample.join().expect("a pipeline compiles"),
                 blur: blur.join().expect("a pipeline compiles"),
+                liquid_glass: liquid_glass.join().expect("a pipeline compiles"),
                 blur_composite: blur_composite.join().expect("a pipeline compiles"),
                 smoothed_blur_composite: smoothed_blur_composite.join().expect("a pipeline compiles"),
             }

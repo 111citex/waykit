@@ -1440,6 +1440,8 @@ pub struct BackdropFilter {
     pub filters: SmallVec<[ScaledFilter; 4]>,
     /// Element opacity captured at paint time, multiplied into the composited result.
     pub opacity: f32,
+    /// Bends what's behind it, too, in shapes of its own.
+    pub glass: Option<Box<crate::ScaledGlass>>,
 }
 
 impl BackdropFilter {

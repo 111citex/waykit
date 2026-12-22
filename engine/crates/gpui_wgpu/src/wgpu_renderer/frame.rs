@@ -1,7 +1,7 @@
 use super::{
     WgpuRenderer, begin_color_render_pass,
     buffers::{InstanceTransport, InstanceUpload},
-    filters::{FILTER_UNIFORMS_PER_COMPOSITE, FrameUniformRequirements},
+    filters::{FILTER_UNIFORMS_PER_COMPOSITE, FrameUniformRequirements, is_sharp},
     path_types,
 };
 use gpui::{
@@ -96,7 +96,8 @@ impl PreparedTargets {
             renderer.ensure_path_textures();
         }
         if requirements.planned.uses_offscreen_target {
-            renderer.ensure_filter_textures(&requirements.planned);
+            let has_sharp_glass = scene.backdrop_filters.iter().any(|filter| filter.glass.is_some() && is_sharp(filter.max_blur_radius()));
+            renderer.ensure_filter_textures(&requirements.planned, has_sharp_glass);
         }
         write_shader_globals(renderer);
 
@@ -463,6 +464,7 @@ impl<'a> FrameEncoder<'a> {
                                 blur_radius: filter.max_blur_radius(),
                                 opacity: filter.opacity,
                                 clip: FilterCompositeClip::RoundedBounds,
+                                glass: filter.glass.as_deref().copied(),
                             },
                         );
                     }
@@ -526,6 +528,7 @@ impl<'a> FrameEncoder<'a> {
                             blur_radius: boundary.max_blur_radius(),
                             opacity: boundary.opacity,
                             clip: FilterCompositeClip::ContentShape,
+                            glass: None,
                         },
                     );
                     pass = begin_scene_render_pass(

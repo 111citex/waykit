@@ -1300,6 +1300,23 @@ pub struct Quad {
     pub padding: u32,
 }
 
+impl Quad {
+    /// Whether it's an ordinary box, which a much lighter shader can draw: one color, a border
+    /// that's the same on every side, plain round corners, and cut by nothing but a rectangle.
+    pub fn is_light(&self) -> bool {
+        let (none, border) = (ScaledPixels(0.), &self.border_widths);
+        let is_round = |corners: &Corners<ScaledPixels>| {
+            [corners.top_left, corners.top_right, corners.bottom_right, corners.bottom_left].iter().any(|r| *r != none)
+        };
+        self.background.as_solid().is_some()
+            && [border.right, border.bottom, border.left].iter().all(|width| *width == border.top)
+            && (border.top == none || (self.border_color.as_solid().is_some() && self.border_style == BorderStyle::Solid))
+            && (self.corner_smoothing == 0. || !is_round(&self.corner_radii))
+            && self.content_mask.fade_out == Edges::default()
+            && self.content_mask.clips.iter().all(|clip| !is_round(&clip.corner_radii))
+    }
+}
+
 impl Default for Quad {
     fn default() -> Self {
         Self {

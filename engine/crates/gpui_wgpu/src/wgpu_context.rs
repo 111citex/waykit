@@ -690,6 +690,7 @@ impl WgpuContext {
 
         // 10-bit video pictures are read as 16-bit planes.
         required_features |= adapter.features() & wgpu::Features::TEXTURE_FORMAT_16BIT_NORM;
+        required_features |= adapter.features() & wgpu::Features::PIPELINE_CACHE;
         let descriptor = wgpu::DeviceDescriptor {
             label: Some("gpui_device"),
             required_features,

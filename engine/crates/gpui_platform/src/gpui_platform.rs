@@ -78,6 +78,13 @@ pub fn current_platform(headless: bool) -> Rc<dyn Platform> {
         let _ = headless;
         Rc::new(gpui_web::WebPlatform::new(true))
     }
+
+    // An Android app brings its own, made from what Android gives it.
+    #[cfg(target_os = "android")]
+    {
+        let _ = headless;
+        unimplemented!("use Application::with_platform on Android")
+    }
 }
 
 /// Returns a new [`HeadlessRenderer`] for the current platform, if available.

@@ -51,6 +51,7 @@ fn instance_binding_entries(source: InstanceBindingSource<'_>) -> Vec<wgpu::Bind
 #[derive(Clone)]
 pub(super) struct WgpuPipelines {
     pub(super) quads: WgpuRenderPipeline,
+    pub(super) light_quads: WgpuRenderPipeline,
     pub(super) smoothed_quads: WgpuRenderPipeline,
     pub(super) shadows: WgpuRenderPipeline,
     pub(super) smoothed_shadows: WgpuRenderPipeline,
@@ -414,6 +415,7 @@ impl WgpuPipelines {
             shader::DataLayout::Surface => &surface_layout,
             shader::DataLayout::Blur => &blur_layout,
         };
+        let cache = kept_pipelines(device);
         let create =
             |specification: shader::Pipeline, target: &wgpu::ColorTargetState, samples, module| {
                 create_render_pipeline(
@@ -423,29 +425,33 @@ impl WgpuPipelines {
                     target,
                     samples,
                     module,
+                    cache.as_ref(),
                 )
             };
 
-        Self {
-            quads: create(shader::QUADS, &scene_target, 1, &shader_module),
-            smoothed_quads: create(shader::SMOOTHED_QUADS, &scene_target, 1, &shader_module),
-            shadows: create(shader::SHADOWS, &scene_target, 1, &shader_module),
-            smoothed_shadows: create(shader::SMOOTHED_SHADOWS, &scene_target, 1, &shader_module),
-            path_rasterization: create(
+        // Each takes a while to compile on a phone's graphics chip: all at once, and kept for
+        // the next start where there's somewhere to keep them.
+        let made = std::thread::scope(|scope| {
+            let quads = scope.spawn(|| create(shader::QUADS, &scene_target, 1, &shader_module));
+            let light_quads = scope.spawn(|| create(shader::LIGHT_QUADS, &scene_target, 1, &shader_module));
+            let smoothed_quads = scope.spawn(|| create(shader::SMOOTHED_QUADS, &scene_target, 1, &shader_module));
+            let shadows = scope.spawn(|| create(shader::SHADOWS, &scene_target, 1, &shader_module));
+            let smoothed_shadows = scope.spawn(|| create(shader::SMOOTHED_SHADOWS, &scene_target, 1, &shader_module));
+            let path_rasterization = scope.spawn(|| create(
                 shader::PATH_RASTERIZATION,
                 &path_rasterization_target,
                 path_sample_count,
                 &shader_module,
-            ),
-            paths: create(shader::PATHS, &path_target, 1, &shader_module),
-            underlines: create(shader::UNDERLINES, &scene_target, 1, &shader_module),
-            monochrome_sprites: create(
+            ));
+            let paths = scope.spawn(|| create(shader::PATHS, &path_target, 1, &shader_module));
+            let underlines = scope.spawn(|| create(shader::UNDERLINES, &scene_target, 1, &shader_module));
+            let monochrome_sprites = scope.spawn(|| create(
                 shader::MONOCHROME_SPRITES,
                 &scene_target,
                 1,
                 &shader_module,
-            ),
-            subpixel_sprites: subpixel_shader_module.as_ref().map(|module| {
+            ));
+            let subpixel_sprites = scope.spawn(|| subpixel_shader_module.as_ref().map(|module| {
                 create(
                     shader::SUBPIXEL_SPRITES,
                     &wgpu::ColorTargetState {
@@ -455,35 +461,58 @@ impl WgpuPipelines {
                     1,
                     module,
                 )
-            }),
-            polychrome_sprites: create(
+            }));
+            let polychrome_sprites = scope.spawn(|| create(
                 shader::POLYCHROME_SPRITES,
                 &scene_target,
                 1,
                 &shader_module,
-            ),
-            smoothed_polychrome_sprites: create(
+            ));
+            let smoothed_polychrome_sprites = scope.spawn(|| create(
                 shader::SMOOTHED_POLYCHROME_SPRITES,
                 &scene_target,
                 1,
                 &shader_module,
-            ),
-            surfaces: create(shader::SURFACES, &composite_target, 1, &shader_module),
-            blur_downsample: create(
+            ));
+            let surfaces = scope.spawn(|| create(shader::SURFACES, &composite_target, 1, &shader_module));
+            let blur_downsample = scope.spawn(|| create(
                 shader::BLUR_DOWNSAMPLE,
                 &overwrite_target,
                 1,
                 &shader_module,
-            ),
-            blur: create(shader::BLUR, &overwrite_target, 1, &shader_module),
-            blur_composite: create(shader::BLUR_COMPOSITE, &composite_target, 1, &shader_module),
-            smoothed_blur_composite: create(
+            ));
+            let blur = scope.spawn(|| create(shader::BLUR, &overwrite_target, 1, &shader_module));
+            let blur_composite = scope.spawn(|| create(shader::BLUR_COMPOSITE, &composite_target, 1, &shader_module));
+            let smoothed_blur_composite = scope.spawn(|| create(
                 shader::SMOOTHED_BLUR_COMPOSITE,
                 &composite_target,
                 1,
                 &shader_module,
-            ),
+            ));
+            Self {
+                quads: quads.join().expect("a pipeline compiles"),
+                light_quads: light_quads.join().expect("a pipeline compiles"),
+                smoothed_quads: smoothed_quads.join().expect("a pipeline compiles"),
+                shadows: shadows.join().expect("a pipeline compiles"),
+                smoothed_shadows: smoothed_shadows.join().expect("a pipeline compiles"),
+                path_rasterization: path_rasterization.join().expect("a pipeline compiles"),
+                paths: paths.join().expect("a pipeline compiles"),
+                underlines: underlines.join().expect("a pipeline compiles"),
+                monochrome_sprites: monochrome_sprites.join().expect("a pipeline compiles"),
+                subpixel_sprites: subpixel_sprites.join().expect("a pipeline compiles"),
+                polychrome_sprites: polychrome_sprites.join().expect("a pipeline compiles"),
+                smoothed_polychrome_sprites: smoothed_polychrome_sprites.join().expect("a pipeline compiles"),
+                surfaces: surfaces.join().expect("a pipeline compiles"),
+                blur_downsample: blur_downsample.join().expect("a pipeline compiles"),
+                blur: blur.join().expect("a pipeline compiles"),
+                blur_composite: blur_composite.join().expect("a pipeline compiles"),
+                smoothed_blur_composite: smoothed_blur_composite.join().expect("a pipeline compiles"),
+            }
+        });
+        if let Some(cache) = &cache {
+            keep_pipelines(cache);
         }
+        made
     }
 }
 
@@ -540,6 +569,36 @@ fn generated_bind_group_layout(
     })
 }
 
+static KEPT_PIPELINES: std::sync::OnceLock<std::path::PathBuf> = std::sync::OnceLock::new();
+
+/// Keeps compiled pipelines in `file` from one start to the next. Call it before opening a window.
+pub fn keep_pipelines_in(file: std::path::PathBuf) {
+    KEPT_PIPELINES.set(file).ok();
+}
+
+fn kept_pipelines(device: &wgpu::Device) -> Option<wgpu::PipelineCache> {
+    if !device.features().contains(wgpu::Features::PIPELINE_CACHE) {
+        return None;
+    }
+    let data = std::fs::read(KEPT_PIPELINES.get()?).ok();
+    log::info!("compiled pipelines kept from before: {} bytes", data.as_ref().map_or(0, Vec::len));
+    // SAFETY: the file is the app's own, written by `keep_pipelines` from `get_data`; wgpu checks
+    // that it's from this graphics chip and driver, and starts empty otherwise.
+    Some(unsafe {
+        device.create_pipeline_cache(&wgpu::PipelineCacheDescriptor { label: Some("gpui_pipelines"), data: data.as_deref(), fallback: true })
+    })
+}
+
+fn keep_pipelines(cache: &wgpu::PipelineCache) {
+    if let (Some(file), Some(data)) = (KEPT_PIPELINES.get(), cache.get_data()) {
+        let part = file.with_extension("part");
+        // Whole or not at all.
+        if std::fs::write(&part, data).and_then(|()| std::fs::rename(&part, file)).is_err() {
+            log::warn!("compiled pipelines couldn't be kept");
+        }
+    }
+}
+
 fn create_shader_module(
     device: &wgpu::Device,
     label: &str,
@@ -571,6 +630,7 @@ fn create_render_pipeline(
     color_target: &wgpu::ColorTargetState,
     sample_count: u32,
     module: &wgpu::ShaderModule,
+    cache: Option<&wgpu::PipelineCache>,
 ) -> WgpuRenderPipeline {
     let raw = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
         label: Some(specification.label),
@@ -600,7 +660,7 @@ fn create_render_pipeline(
             ..Default::default()
         },
         multiview_mask: None,
-        cache: None,
+        cache,
     });
     WgpuRenderPipeline { raw, specification }
 }

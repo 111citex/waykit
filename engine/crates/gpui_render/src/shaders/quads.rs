@@ -613,6 +613,89 @@ pub mod quad {
         blend_color(color, antialiased_coverage(distances.outer) * fade)
     }
 
+    /// An ordinary box: one color, corners rounded or not, the same one-color border on every
+    /// side or none, and cut by nothing but a rectangle. Everything it needs comes from the vertex
+    /// stage: phones' graphics chips take far longer to read a `Quad` for every pixel.
+    #[derive(Wgsl)]
+    pub struct LightQuadVarying {
+        #[builtin(position)]
+        pub position: Vec4f,
+        #[location(0)]
+        pub clip_distances: Vec4f,
+        #[location(1)]
+        #[interpolate(flat)]
+        pub fill: Vec4f,
+        #[location(2)]
+        #[interpolate(flat)]
+        pub border: Vec4f,
+        /// The box's middle, and half its size.
+        #[location(3)]
+        #[interpolate(flat)]
+        pub shape: Vec4f,
+        #[location(4)]
+        #[interpolate(flat)]
+        pub radii: Vec4f,
+        #[location(5)]
+        #[interpolate(flat)]
+        pub border_width: f32,
+    }
+
+    #[vertex]
+    pub fn vertex_light_quad(
+        #[builtin(vertex_index)] vertex_id: u32,
+        #[builtin(instance_index)] instance_id: u32,
+    ) -> LightQuadVarying {
+        let quad = get!(QUADS)[instance_id as usize];
+        let vertex = prepare_quad_vertex(vertex_id, instance_id, quad);
+        let half_size = quad.bounds.size / 2.0;
+        let middle = quad.bounds.origin + half_size;
+        LightQuadVarying {
+            position: vertex.position,
+            clip_distances: vertex.clip_distances,
+            fill: vertex.fill.solid,
+            border: vertex.border.solid,
+            shape: vec4f(middle.x, middle.y, half_size.x, half_size.y),
+            radii: vec4f(
+                quad.corner_radii.top_left,
+                quad.corner_radii.top_right,
+                quad.corner_radii.bottom_right,
+                quad.corner_radii.bottom_left,
+            ),
+            border_width: quad.border_widths.top,
+        }
+    }
+
+    #[fragment]
+    pub fn fragment_light_quad(input: LightQuadVarying) -> Vec4f {
+        if is_clipped(input.clip_distances) {
+            return transparent();
+        }
+        let from_middle = vec2f(input.position.x - input.shape.x, input.position.y - input.shape.y);
+        let left = select(input.radii.w, input.radii.x, from_middle.y < 0.0);
+        let right = select(input.radii.z, input.radii.y, from_middle.y < 0.0);
+        let radius = select(right, left, from_middle.x < 0.0);
+        let beyond = vec2f(
+            abs(from_middle.x) - input.shape.z + radius,
+            abs(from_middle.y) - input.shape.w + radius,
+        );
+        let outside = length(vec2f(max(beyond.x, 0.0), max(beyond.y, 0.0)));
+        let distance = outside + min(max(beyond.x, beyond.y), 0.0) - radius;
+        // Well inside, which is nearly everywhere, it's the box's own color.
+        if distance < -(input.border_width + 1.0) {
+            return blend_color(input.fill, 1.0);
+        }
+        let edge = select(
+            0.0,
+            1.0 - antialiased_coverage(distance + input.border_width),
+            input.border_width > 0.0,
+        );
+        let with_border = over(input.fill, input.border);
+        let color = mix(input.fill, with_border, vec4f(edge, edge, edge, edge));
+        // A box without round corners ends exactly at its edge, as the other shader has it.
+        let coverage = select(1.0, antialiased_coverage(distance), radius > 0.0);
+        blend_color(color, coverage)
+    }
+
     #[derive(Wgsl)]
     pub struct SmoothedQuadVarying {
         #[builtin(position)]

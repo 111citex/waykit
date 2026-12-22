@@ -25,6 +25,7 @@ mod path_types;
 #[cfg(not(target_family = "wasm"))]
 mod picture;
 mod pipelines;
+pub use pipelines::keep_pipelines_in;
 mod platform;
 mod resources;
 mod settings;

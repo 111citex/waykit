@@ -21,12 +21,18 @@ impl WgpuRenderer {
         pass: &mut wgpu::RenderPass<'_>,
     ) -> frame::DrawResult {
         let pipelines = &self.resources().pipelines;
-        let pipeline = if smoothed {
-            &pipelines.smoothed_quads
-        } else {
-            &pipelines.quads
-        };
-        self.draw_instances(quads, pipeline, instances, pass)
+        // Boxes in a row that can use the light shader go together, in the order they're drawn.
+        for run in quads.chunk_by(|a, b| a.is_light() == b.is_light()) {
+            let pipeline = if run[0].is_light() {
+                &pipelines.light_quads
+            } else if smoothed {
+                &pipelines.smoothed_quads
+            } else {
+                &pipelines.quads
+            };
+            self.draw_instances(run, pipeline, instances, pass)?;
+        }
+        Ok(())
     }
 
     pub(super) fn draw_shadows(

@@ -55,6 +55,7 @@ pub(super) struct WgpuPipelines {
     pub(super) flat_pieces: WgpuRenderPipeline,
     /// The same for solid colors, which needn't be mixed with what's below.
     pub(super) solid_pieces: WgpuRenderPipeline,
+    pub(super) round_corners: WgpuRenderPipeline,
     pub(super) smoothed_corners: WgpuRenderPipeline,
     pub(super) smoothed_quads: WgpuRenderPipeline,
     pub(super) shadows: WgpuRenderPipeline,
@@ -422,7 +423,8 @@ impl WgpuPipelines {
         let cache = kept_pipelines(device);
         let create =
             |specification: shader::Pipeline, target: &wgpu::ColorTargetState, samples, module| {
-                create_render_pipeline(
+                let start = std::time::Instant::now();
+                let made = create_render_pipeline(
                     device,
                     specification,
                     layout_for(specification.data_layout),
@@ -430,16 +432,21 @@ impl WgpuPipelines {
                     samples,
                     module,
                     cache.as_ref(),
-                )
+                );
+                log::debug!("compiled {} in {:?}", specification.label, start.elapsed());
+                made
             };
 
+        // Phones can't draw the exact curve fast enough, nor compile it.
+        let smooth = if cfg!(target_os = "android") { shader::LIGHT_CORNERS } else { shader::SMOOTHED_CORNERS };
         // Each takes a while to compile on a phone's graphics chip: all at once, and kept for
         // the next start where there's somewhere to keep them.
         let made = std::thread::scope(|scope| {
             let quads = scope.spawn(|| create(shader::QUADS, &scene_target, 1, &shader_module));
             let flat_pieces = scope.spawn(|| create(shader::FLAT_PIECES, &scene_target, 1, &shader_module));
             let solid_pieces = scope.spawn(|| create(shader::FLAT_PIECES, &overwrite_target, 1, &shader_module));
-            let smoothed_corners = scope.spawn(|| create(shader::SMOOTHED_CORNERS, &scene_target, 1, &shader_module));
+            let round_corners = scope.spawn(|| create(shader::ROUND_CORNERS, &scene_target, 1, &shader_module));
+            let smoothed_corners = scope.spawn(|| create(smooth, &scene_target, 1, &shader_module));
             let light_quads = scope.spawn(|| create(shader::LIGHT_QUADS, &scene_target, 1, &shader_module));
             let smoothed_quads = scope.spawn(|| create(shader::SMOOTHED_QUADS, &scene_target, 1, &shader_module));
             let shadows = scope.spawn(|| create(shader::SHADOWS, &scene_target, 1, &shader_module));
@@ -500,6 +507,7 @@ impl WgpuPipelines {
                 quads: quads.join().expect("a pipeline compiles"),
                 flat_pieces: flat_pieces.join().expect("a pipeline compiles"),
                 solid_pieces: solid_pieces.join().expect("a pipeline compiles"),
+                round_corners: round_corners.join().expect("a pipeline compiles"),
                 smoothed_corners: smoothed_corners.join().expect("a pipeline compiles"),
                 light_quads: light_quads.join().expect("a pipeline compiles"),
                 smoothed_quads: smoothed_quads.join().expect("a pipeline compiles"),

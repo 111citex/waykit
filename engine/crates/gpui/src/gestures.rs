@@ -793,7 +793,6 @@ impl TouchGestureRecognizer {
                         Axis::Horizontal => velocity.y = 0.,
                     }
                     let speed = (velocity.x.powi(2) + velocity.y.powi(2)).sqrt();
-                    log::info!("lifted: speed {speed:.0}, stopped {finger_stopped}, samples {:?}", touch.velocity_tracker.samples.iter().map(|(at, p)| (now.duration_since(*at).as_millis(), f32::from(p.y).round())).collect::<Vec<_>>());
                     let mut release_delta = event.position - touch.emitted_position;
                     lock_delta_to_axis(&mut release_delta, axis);
                     if speed >= self.tuning.min_fling_velocity {
@@ -819,7 +818,6 @@ impl TouchGestureRecognizer {
                             } else {
                                 0.
                             };
-                            log::info!("glide: {speed:.0} px/s for {duration:?}, {total_distance:.0} px, from {} samples", touch.velocity_tracker.samples.len());
                             self.momentum = Some(Momentum {
                                 position: touch.start_position,
                                 direction,
@@ -1006,7 +1004,6 @@ impl TouchGestureRecognizer {
         );
         let position = momentum.position;
         if elapsed >= momentum.duration {
-            log::info!("glide done after {elapsed:?}, {distance:.0} px");
             self.momentum = None;
             Some(RecognizedTouchGesture::Scroll(scroll_event(
                 position,
@@ -2222,6 +2219,7 @@ mod tests {
 
     fn touch_event(id: TouchId, phase: TouchPhase, x: f32, y: f32) -> TouchEvent {
         TouchEvent {
+            time: None,
             id,
             phase,
             position: point(px(x), px(y)),

@@ -42,7 +42,8 @@ impl WgpuRenderer {
         for run in quads.chunk_by(|a, b| {
             a.weight() == b.weight()
                 && a.is_solid() == b.is_solid()
-                && (a.weight() != QuadWeight::Rounded || a.order == b.order)
+                && (a.weight() != QuadWeight::Rounded
+                    || (a.order == b.order && (a.corner_smoothing > 0.) == (b.corner_smoothing > 0.)))
         }) {
             let count = run.len() as u32;
             let pieces = if run[0].is_solid() { &pipelines.solid_pieces } else { &pipelines.flat_pieces };
@@ -50,7 +51,9 @@ impl WgpuRenderer {
                 QuadWeight::Flat => draw(pieces, first, count),
                 QuadWeight::Rounded => {
                     draw(pieces, first, count);
-                    draw(&pipelines.smoothed_corners, first, count);
+                    let corners =
+                        if run[0].corner_smoothing > 0. { &pipelines.smoothed_corners } else { &pipelines.round_corners };
+                    draw(corners, first, count);
                 }
                 QuadWeight::Light => draw(&pipelines.light_quads, first, count),
                 QuadWeight::Full if smoothed => draw(&pipelines.smoothed_quads, first, count),

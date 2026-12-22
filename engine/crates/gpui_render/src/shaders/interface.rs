@@ -105,6 +105,8 @@ define_pipelines! {
     QUADS: "quads", vertex_quad, fragment_quad, TriangleStrip, Instances, Rectangle;
     LIGHT_QUADS: "light_quads", vertex_light_quad, fragment_light_quad, TriangleStrip, Instances, Rectangle;
     FLAT_PIECES: "flat_pieces", vertex_flat_pieces, fragment_flat_pieces, TriangleList, Instances, Pieces;
+    ROUND_CORNERS: "round_corners", vertex_round_corners, fragment_round_corners, TriangleList, Instances, Corners;
+    LIGHT_CORNERS: "light_corners", vertex_light_corners, fragment_light_corners, TriangleList, Instances, Corners;
     SMOOTHED_CORNERS: "smoothed_corners", vertex_smoothed_corners, fragment_smoothed_corners, TriangleList, Instances, Corners;
     SMOOTHED_QUADS: "smoothed_quads", vertex_smoothed_quad, fragment_smoothed_quad, TriangleStrip, Instances, Rectangle;
     SHADOWS: "shadows", vertex_shadow, fragment_shadow, TriangleStrip, Instances, Rectangle;

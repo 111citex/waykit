@@ -10969,6 +10969,7 @@ mod tests {
             .update(cx, |_, window, cx| {
                 window.dispatch_event(
                     TouchEvent {
+                        time: None,
                         id,
                         phase,
                         position: point(px(x), px(0.)),

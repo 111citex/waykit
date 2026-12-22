@@ -401,6 +401,18 @@ impl<'a> FrameEncoder<'a> {
     }
 
     fn encode_commands(&mut self) -> DrawResult {
+        {
+            static FRAMES: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+            if FRAMES.fetch_add(1, std::sync::atomic::Ordering::Relaxed) == 40 {
+                let scene = self.scene;
+                let area = |b: gpui::Bounds<gpui::ScaledPixels>| b.size.width.0.max(0.) * b.size.height.0.max(0.) / 1000.;
+                for weight in [gpui::QuadWeight::Flat, gpui::QuadWeight::Rounded, gpui::QuadWeight::Light, gpui::QuadWeight::Full] {
+                    let these: Vec<_> = scene.quads.iter().filter(|q| q.weight() == weight).collect();
+                    log::info!("made of: {weight:?} {} boxes, {:.0}k pixels, {} solid", these.len(), these.iter().map(|q| area(q.bounds.intersect(&q.content_mask.bounds))).sum::<f32>(), these.iter().filter(|q| q.is_solid()).count());
+                }
+                log::info!("made of: {} shadows, {:.0}k pixels; {} letters, {:.0}k; {} pictures; {} paths; {} blurs; {} filters; {} commands", scene.shadows.len(), scene.shadows.iter().map(|s| area(s.bounds.intersect(&s.content_mask.bounds))).sum::<f32>(), scene.monochrome_sprites.len(), scene.monochrome_sprites.iter().map(|s| area(s.bounds)).sum::<f32>(), scene.polychrome_sprites.len(), scene.paths.len(), scene.backdrop_filters.len(), scene.filter_boundaries.len(), scene.render_commands().len());
+            }
+        }
         let mut pass = begin_scene_render_pass(
             self.renderer,
             &mut self.encoder,

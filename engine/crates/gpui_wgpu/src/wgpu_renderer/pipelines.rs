@@ -52,7 +52,9 @@ fn instance_binding_entries(source: InstanceBindingSource<'_>) -> Vec<wgpu::Bind
 pub(super) struct WgpuPipelines {
     pub(super) quads: WgpuRenderPipeline,
     pub(super) light_quads: WgpuRenderPipeline,
-    pub(super) light_smoothed_quads: WgpuRenderPipeline,
+    pub(super) flat_pieces: WgpuRenderPipeline,
+    /// The same for solid colors, which needn't be mixed with what's below.
+    pub(super) solid_pieces: WgpuRenderPipeline,
     pub(super) smoothed_corners: WgpuRenderPipeline,
     pub(super) smoothed_quads: WgpuRenderPipeline,
     pub(super) shadows: WgpuRenderPipeline,
@@ -435,7 +437,8 @@ impl WgpuPipelines {
         // the next start where there's somewhere to keep them.
         let made = std::thread::scope(|scope| {
             let quads = scope.spawn(|| create(shader::QUADS, &scene_target, 1, &shader_module));
-            let light_smoothed_quads = scope.spawn(|| create(shader::LIGHT_SMOOTHED_QUADS, &scene_target, 1, &shader_module));
+            let flat_pieces = scope.spawn(|| create(shader::FLAT_PIECES, &scene_target, 1, &shader_module));
+            let solid_pieces = scope.spawn(|| create(shader::FLAT_PIECES, &overwrite_target, 1, &shader_module));
             let smoothed_corners = scope.spawn(|| create(shader::SMOOTHED_CORNERS, &scene_target, 1, &shader_module));
             let light_quads = scope.spawn(|| create(shader::LIGHT_QUADS, &scene_target, 1, &shader_module));
             let smoothed_quads = scope.spawn(|| create(shader::SMOOTHED_QUADS, &scene_target, 1, &shader_module));
@@ -495,7 +498,8 @@ impl WgpuPipelines {
             ));
             Self {
                 quads: quads.join().expect("a pipeline compiles"),
-                light_smoothed_quads: light_smoothed_quads.join().expect("a pipeline compiles"),
+                flat_pieces: flat_pieces.join().expect("a pipeline compiles"),
+                solid_pieces: solid_pieces.join().expect("a pipeline compiles"),
                 smoothed_corners: smoothed_corners.join().expect("a pipeline compiles"),
                 light_quads: light_quads.join().expect("a pipeline compiles"),
                 smoothed_quads: smoothed_quads.join().expect("a pipeline compiles"),

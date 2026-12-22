@@ -37,21 +37,22 @@ impl WgpuRenderer {
             pass.draw(0..pipeline.fixed_vertex_count(), first..first + count);
         };
         // Boxes in a row that can use the same shader go together, in the order they're drawn.
-        // Smooth corners are drawn after what's between them, so only boxes that can't overlap
-        // (those of the same order) go together.
+        // Corners are drawn after what's between them, so only boxes that can't overlap (those of
+        // the same order) go together.
         for run in quads.chunk_by(|a, b| {
-            a.weight() == b.weight() && (a.weight() != QuadWeight::LightSmoothed || a.order == b.order)
+            a.weight() == b.weight()
+                && a.is_solid() == b.is_solid()
+                && (a.weight() != QuadWeight::Rounded || a.order == b.order)
         }) {
             let count = run.len() as u32;
-            if run[0].weight() == QuadWeight::Full {
-                log::debug!("full: {:?} {:?} widths {:?} radii {:?} clips {:?}", run[0].bounds, run[0].background, run[0].border_widths, run[0].corner_radii, run[0].content_mask.clips);
-            }
+            let pieces = if run[0].is_solid() { &pipelines.solid_pieces } else { &pipelines.flat_pieces };
             match run[0].weight() {
-                QuadWeight::Light => draw(&pipelines.light_quads, first, count),
-                QuadWeight::LightSmoothed => {
-                    draw(&pipelines.light_smoothed_quads, first, count);
+                QuadWeight::Flat => draw(pieces, first, count),
+                QuadWeight::Rounded => {
+                    draw(pieces, first, count);
                     draw(&pipelines.smoothed_corners, first, count);
                 }
+                QuadWeight::Light => draw(&pipelines.light_quads, first, count),
                 QuadWeight::Full if smoothed => draw(&pipelines.smoothed_quads, first, count),
                 QuadWeight::Full => draw(&pipelines.quads, first, count),
             }

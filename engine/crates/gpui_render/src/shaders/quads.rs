@@ -931,94 +931,109 @@ pub mod quad {
     }
 
     #[derive(Wgsl)]
-    pub struct LightSmoothedQuadVarying {
+    pub struct FlatPieceVarying {
         #[builtin(position)]
         pub position: Vec4f,
         #[location(0)]
-        pub clip_distances: Vec4f,
-        #[location(1)]
         #[interpolate(flat)]
-        pub fill: Vec4f,
-        #[location(2)]
-        #[interpolate(flat)]
-        pub border: Vec4f,
-        #[location(3)]
-        #[interpolate(flat)]
-        pub shape: Vec4f,
-        /// The corners' pieces, left out here: how far each goes, across and down.
-        #[location(4)]
-        #[interpolate(flat)]
-        pub across: Vec4f,
-        #[location(5)]
-        #[interpolate(flat)]
-        pub down: Vec4f,
-        #[location(6)]
-        #[interpolate(flat)]
-        pub border_width: f32,
+        pub color: Vec4f,
     }
 
+    /// Where one flat piece of a box is, as its left, top, right and bottom. The corners' own
+    /// squares, `reaches` wide, are left out.
+    pub fn flat_piece(quad: Quad, piece: u32, reaches: Vec4f) -> Vec4f {
+        let start = quad.bounds.origin;
+        let end = quad.bounds.origin + quad.bounds.size;
+        let widths = quad.border_widths;
+        // The edges, first those that go from corner to corner.
+        if piece == 7u32 {
+            return vec4f(start.x + reaches.x, start.y, end.x - reaches.y, start.y + widths.top);
+        }
+        if piece == 8u32 {
+            return vec4f(start.x + reaches.w, end.y - widths.bottom, end.x - reaches.z, end.y);
+        }
+        if piece == 9u32 {
+            return vec4f(
+                start.x,
+                start.y + max(reaches.x, widths.top),
+                start.x + widths.left,
+                end.y - max(reaches.w, widths.bottom),
+            );
+        }
+        if piece == 10u32 {
+            return vec4f(
+                end.x - widths.right,
+                start.y + max(reaches.y, widths.top),
+                end.x,
+                end.y - max(reaches.z, widths.bottom),
+            );
+        }
+        // What the edges enclose.
+        let left = start.x + widths.left;
+        let top = start.y + widths.top;
+        let right = end.x - widths.right;
+        let bottom = end.y - widths.bottom;
+        let upper = start.y + max(reaches.x, reaches.y);
+        let lower = end.y - max(reaches.z, reaches.w);
+        if piece == 0u32 {
+            return vec4f(left, max(top, upper), right, min(bottom, lower));
+        }
+        if piece == 1u32 {
+            return vec4f(max(left, start.x + reaches.x), top, min(right, end.x - reaches.y), min(upper, bottom));
+        }
+        if piece == 2u32 {
+            return vec4f(max(left, start.x + reaches.w), max(lower, top), min(right, end.x - reaches.z), bottom);
+        }
+        // Beside a corner that's larger than its neighbor.
+        if piece == 3u32 {
+            return vec4f(left, max(top, start.y + reaches.x), start.x + reaches.x, upper);
+        }
+        if piece == 4u32 {
+            return vec4f(end.x - reaches.y, max(top, start.y + reaches.y), right, upper);
+        }
+        if piece == 5u32 {
+            return vec4f(end.x - reaches.z, lower, right, min(bottom, end.y - reaches.z));
+        }
+        vec4f(left, lower, start.x + reaches.w, min(bottom, end.y - reaches.w))
+    }
+
+    /// A box without its corners, cut into pieces of one color each. Boxes are on whole pixels,
+    /// so nothing is left to work out for a pixel.
     #[vertex]
-    pub fn vertex_light_smoothed_quad(
+    pub fn vertex_flat_pieces(
         #[builtin(vertex_index)] vertex_id: u32,
         #[builtin(instance_index)] instance_id: u32,
-    ) -> LightSmoothedQuadVarying {
+    ) -> FlatPieceVarying {
         let quad = get!(QUADS)[instance_id as usize];
         let vertex = prepare_quad_vertex(vertex_id, instance_id, quad);
-        let smoothing = light_smoothing(quad);
-        let reaches = ceil(normalized_superellipse_reaches(quad.corner_radii, smoothing));
-        let half_size = quad.bounds.size / 2.0;
-        let middle = quad.bounds.origin + half_size;
-        LightSmoothedQuadVarying {
-            position: vertex.position,
-            clip_distances: vertex.clip_distances,
-            fill: vertex.fill.solid,
-            border: vertex.border.solid,
-            shape: vec4f(middle.x, middle.y, half_size.x, half_size.y),
-            across: reaches,
-            down: reaches,
-            border_width: quad.border_widths.top,
+        let piece = vertex_id / 6u32;
+        let step = vertex_id % 6u32;
+        // Two triangles: 0 1 2, 2 1 3.
+        let place = select(select(select(step, 2u32, step == 3u32), 1u32, step == 4u32), 3u32, step == 5u32);
+        let reaches = ceil(normalized_superellipse_reaches(quad.corner_radii, light_smoothing(quad)));
+        let whole = flat_piece(quad, piece, reaches);
+        let mask = quad.content_mask.bounds;
+        let mask_end = mask.origin + mask.size;
+        let origin = vec2f(max(whole.x, mask.origin.x), max(whole.y, mask.origin.y));
+        let is_edge = piece > 6u32;
+        let is_seen = is_edge || vertex.fill.solid.w > 0.0;
+        let bounds = Bounds {
+            origin,
+            size: vec2f(
+                select(0.0, max(min(whole.z, mask_end.x) - origin.x, 0.0), is_seen),
+                select(0.0, max(min(whole.w, mask_end.y) - origin.y, 0.0), is_seen),
+            ),
+        };
+        let edge = over(vertex.fill.solid, vertex.border.solid);
+        FlatPieceVarying {
+            position: rectangle_vertex(place, bounds).clip_position,
+            color: blend_color(select(vertex.fill.solid, edge, is_edge), 1.0),
         }
     }
 
     #[fragment]
-    pub fn fragment_light_smoothed_quad(input: LightSmoothedQuadVarying) -> Vec4f {
-        if is_clipped(input.clip_distances) {
-            return transparent();
-        }
-        let from_middle = vec2f(input.position.x - input.shape.x, input.position.y - input.shape.y);
-        let is_left = from_middle.x < 0.0;
-        let is_upper = from_middle.y < 0.0;
-        let across = select(
-            select(input.across.z, input.across.w, is_left),
-            select(input.across.y, input.across.x, is_left),
-            is_upper,
-        );
-        let down = select(
-            select(input.down.z, input.down.w, is_left),
-            select(input.down.y, input.down.x, is_left),
-            is_upper,
-        );
-        let from_side = input.shape.z - abs(from_middle.x);
-        let from_end = input.shape.w - abs(from_middle.y);
-        if from_side < across && from_end < down {
-            return transparent();
-        }
-        let within = min(from_side, from_end);
-        // Past the border, which is nearly everywhere, it's the box's own color.
-        if within > input.border_width + 1.0 {
-            return blend_color(input.fill, 1.0);
-        }
-        let edge = select(
-            0.0,
-            1.0 - antialiased_coverage(input.border_width - within),
-            input.border_width > 0.0,
-        );
-        let color = mix(
-            input.fill,
-            over(input.fill, input.border),
-            vec4f(edge, edge, edge, edge),
-        );
-        blend_color(color, 1.0)
+    pub fn fragment_flat_pieces(input: FlatPieceVarying) -> Vec4f {
+        input.color
     }
 
     #[fragment]

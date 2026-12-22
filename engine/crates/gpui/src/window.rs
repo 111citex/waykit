@@ -5860,7 +5860,9 @@ impl Window {
             padding: 0,
         };
 
-        if !quad.background.is_transparent() {
+        // These are drawn without their empty middle as they are.
+        let is_in_pieces = matches!(quad.weight(), crate::QuadWeight::Flat | crate::QuadWeight::Rounded);
+        if is_in_pieces || !quad.background.is_transparent() {
             self.next_frame.scene.insert_primitive(quad);
             return;
         }

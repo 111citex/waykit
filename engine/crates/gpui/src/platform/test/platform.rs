@@ -22,6 +22,8 @@ use std::{
 
 /// TestPlatform implements the Platform trait for use in tests.
 pub(crate) struct TestPlatform {
+    /// How many pixels to a point windows opened from now on have.
+    pub(crate) scale_factor: std::cell::Cell<f32>,
     background_executor: BackgroundExecutor,
     foreground_executor: ForegroundExecutor,
 
@@ -161,6 +163,7 @@ impl TestPlatform {
             system_notifications: Default::default(),
             text_system,
             headless_renderer_factory,
+            scale_factor: std::cell::Cell::new(2.),
         })
     }
 

@@ -20,6 +20,7 @@ use std::{
 };
 
 pub(crate) struct TestWindowState {
+    scale_factor: f32,
     pub(crate) bounds: Bounds<Pixels>,
     pub(crate) handle: AnyWindowHandle,
     display: Rc<dyn PlatformDisplay>,
@@ -86,7 +87,9 @@ impl TestWindow {
             Some(r) => r.sprite_atlas(),
             None => Arc::new(TestAtlas::new()),
         };
+        let scale_factor = platform.upgrade().map_or(2., |platform| platform.scale_factor.get());
         Self(Rc::new(Mutex::new(TestWindowState {
+            scale_factor,
             bounds: params.bounds,
             display,
             platform,
@@ -255,7 +258,7 @@ impl PlatformWindow for TestWindow {
     }
 
     fn scale_factor(&self) -> f32 {
-        2.0
+        self.0.lock().scale_factor
     }
 
     fn appearance(&self) -> WindowAppearance {

@@ -52,6 +52,7 @@ pub struct HeadlessAppContext {
     pub foreground_executor: ForegroundExecutor,
     dispatcher: TestDispatcher,
     text_system: Arc<TextSystem>,
+    platform: Rc<TestPlatform>,
 }
 
 impl HeadlessAppContext {
@@ -103,7 +104,7 @@ impl HeadlessAppContext {
         let text_system = Arc::new(TextSystem::new(platform_text_system));
         let http_client = crate::http_client::FakeHttpClient::with_404_response();
         let app = App::new_app(
-            platform,
+            platform.clone(),
             AssetRegistry::from(asset_source).into(),
             http_client,
         );
@@ -115,6 +116,7 @@ impl HeadlessAppContext {
             foreground_executor,
             dispatcher,
             text_system,
+            platform,
         }
     }
 
@@ -143,6 +145,11 @@ impl HeadlessAppContext {
                 .show(false),
             build_root,
         )
+    }
+
+    /// Sets how many pixels to a point windows have that are opened after this. It's 2 otherwise.
+    pub fn set_scale_factor(&self, scale_factor: f32) {
+        self.platform.scale_factor.set(scale_factor);
     }
 
     /// Runs pending tasks until none can make progress. This doesn't move the simulated clock.

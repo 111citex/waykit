@@ -4,11 +4,11 @@ mod controls;
 mod icons;
 mod previews;
 
-pub use controls::{ControlsLook, QualityChosen, VideoControls};
+pub use controls::{ControlsLook, QualityChosen, SubtitlesChosen, VideoControls};
 use previews::Previews;
 
 use alhazen_core::{FrameFormat, Player, PlayerConfig, Source, VideoFrame};
-pub use alhazen_core::{PlayerEvent, PlayerState};
+pub use alhazen_core::{PlayerEvent, PlayerState, subtitle::SubtitleTrack};
 use gpui::{
     App, AppContext, Bounds, Context, Corners, DevicePixels, Element, ElementId, Entity, EntityId,
     EventEmitter, GlobalElementId, InspectorElementId, IntoElement, LayoutId, ObjectFit, Pixels,
@@ -48,6 +48,8 @@ pub struct VideoPlayer {
     number: u64,
     shown_size: Option<(u32, u32)>,
     plays: bool,
+    /// Where to go once it's open.
+    start: Option<Duration>,
     volume: f32,
     muted: bool,
     speed: f64,
@@ -86,6 +88,7 @@ impl VideoPlayer {
             number: 0,
             shown_size: None,
             plays: false,
+            start: None,
             volume: 1.,
             muted: false,
             speed: 1.,
@@ -143,7 +146,7 @@ impl VideoPlayer {
                 player.set_muted(this.muted);
                 player.set_speed(this.speed);
                 player.set_max_output_size(this.shown_size);
-                if let Some(at) = at {
+                if let Some(at) = this.start.take().or(at) {
                     player.seek(at);
                 }
                 if this.plays {
@@ -197,10 +200,12 @@ impl VideoPlayer {
         cx.notify();
     }
 
-    /// Goes to a moment.
+    /// Goes to a moment. It may be called before the video is open.
     pub fn seek(&mut self, to: Duration, cx: &mut Context<Self>) {
         if let Some(player) = &self.player {
             player.seek(to);
+        } else {
+            self.start = Some(to);
         }
         cx.notify();
     }

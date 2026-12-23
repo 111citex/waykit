@@ -1,19 +1,19 @@
-//! Controls over a video: play, skip, volume, speed, quality, fullscreen, a title, and a
-//! playback bar with pictures while hovering it.
+//! Controls over a video: play, skip, volume, speed, quality, subtitles, fullscreen, a title,
+//! and a playback bar with pictures while hovering it.
 //!
 //! Two looks: a compact glass panel, and a cinema look for fullscreen, like Apple's TV app.
 //! Both follow Apple's style. The icons and the code are waykit's own.
 
 use super::{VideoPlayer, icons, video};
 use crate::components::{Menu, MenuItem, MenuLook, MenuPlacement};
-use alhazen_core::{PlayerState, VideoFrame};
+use alhazen_core::{PlayerState, VideoFrame, subtitle::SubtitleTrack};
 use gpui::{
     App, Bounds, Context, Corners, DispatchPhase, Div, Entity, EventEmitter, FocusHandle,
-    FontFeatures, FontWeight, Hitbox, HitboxBehavior, Hsla, IntoElement, KeyDownEvent, MouseButton,
-    MouseDownEvent, MouseMoveEvent, MouseUpEvent, ObjectFit, PaintQuad, Pixels, Render,
-    SharedString, Size, Stateful, Subscription, VideoFrameParams, WeakEntity, Window, anchored,
-    canvas, deferred, div, hsla, linear_color_stop, linear_gradient, point, prelude::*, px,
-    relative, size, svg,
+    Focusable, FontFeatures, FontWeight, Hitbox, HitboxBehavior, Hsla, IntoElement, KeyDownEvent,
+    MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, ObjectFit, PaintQuad, Pixels,
+    Render, SharedString, Size, Stateful, Subscription, VideoFrameParams, WeakEntity, Window,
+    anchored, canvas, deferred, div, hsla, linear_color_stop, linear_gradient, point, prelude::*,
+    px, relative, size, svg,
 };
 use std::{
     cell::Cell,
@@ -71,6 +71,11 @@ pub enum ControlsLook {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct QualityChosen(pub Option<usize>);
 
+/// Subtitles were picked in the subtitles menu, or with C. `None` is Off. Answer it with
+/// [`VideoControls::set_subtitles`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SubtitlesChosen(pub Option<usize>);
+
 /// Which bar.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Bar {
@@ -83,6 +88,7 @@ enum Bar {
 enum MenuKind {
     Speed,
     Quality,
+    Subtitles,
 }
 
 /// Something that fades between hidden (0) and shown (1).
@@ -166,7 +172,8 @@ impl Glide {
 /// A video with controls over it. Put it where the video goes; it fills its parent.
 ///
 /// Keys, once it's clicked: Space or K plays and pauses, Left and Right jump 5 seconds, J and L
-/// jump 10, Up and Down change the volume, M mutes, F goes fullscreen, and Escape leaves it.
+/// jump 10, Up and Down change the volume, M mutes, C turns subtitles on and off, F goes
+/// fullscreen, and Escape leaves it.
 pub struct VideoControls {
     player: Entity<VideoPlayer>,
     focus: FocusHandle,
@@ -197,6 +204,12 @@ pub struct VideoControls {
     description: Option<SharedString>,
     qualities: Vec<SharedString>,
     quality: Option<usize>,
+    /// The subtitles there are to pick from.
+    subtitle_names: Vec<SharedString>,
+    subtitle: Option<usize>,
+    /// What C turns back on.
+    last_subtitle: usize,
+    subtitles: Option<SubtitleTrack>,
     menu: Option<(MenuKind, Instant)>,
     /// The menu that just closed, so the click that closed it doesn't open it again.
     menu_closed: Option<(MenuKind, Instant)>,
@@ -204,6 +217,13 @@ pub struct VideoControls {
 }
 
 impl EventEmitter<QualityChosen> for VideoControls {}
+impl EventEmitter<SubtitlesChosen> for VideoControls {}
+
+impl Focusable for VideoControls {
+    fn focus_handle(&self, _: &App) -> FocusHandle {
+        self.focus.clone()
+    }
+}
 
 impl VideoControls {
     /// Controls for `player`. Pictures for hovering the playback bar start being made.
@@ -233,6 +253,10 @@ impl VideoControls {
             description: None,
             qualities: Vec::new(),
             quality: None,
+            subtitle_names: Vec::new(),
+            subtitle: None,
+            last_subtitle: 0,
+            subtitles: None,
             menu: None,
             menu_closed: None,
             _window_bounds: None,
@@ -242,6 +266,111 @@ impl VideoControls {
     /// The player it controls.
     pub fn player(&self) -> &Entity<VideoPlayer> {
         &self.player
+    }
+
+    /// Controls another player from now on, such as for the next video. The title, the qualities
+    /// and the subtitles were the last one's, so they go.
+    pub fn set_player(&mut self, player: Entity<VideoPlayer>, cx: &mut Context<Self>) {
+        player.update(cx, |player, _| player.make_previews());
+        cx.observe(&player, |_, _, cx| cx.notify()).detach();
+        self.player = player;
+        self.title = None;
+        self.description = None;
+        self.qualities.clear();
+        self.quality = None;
+        self.subtitle_names.clear();
+        self.subtitle = None;
+        self.last_subtitle = 0;
+        self.subtitles = None;
+        self.menu = None;
+        self.hovered = None;
+        self.dragged = None;
+        self.time_glide = Rc::default();
+        self.wake(cx);
+        cx.notify();
+    }
+
+    /// The subtitles there are to pick from, and which are on. The menu for them is there once
+    /// there are any. Picking some emits [`SubtitlesChosen`].
+    pub fn set_subtitle_names(
+        &mut self,
+        names: impl IntoIterator<Item = impl Into<SharedString>>,
+        chosen: Option<usize>,
+        cx: &mut Context<Self>,
+    ) {
+        self.subtitle_names = names.into_iter().map(Into::into).collect();
+        self.subtitle = chosen.filter(|index| *index < self.subtitle_names.len());
+        self.last_subtitle = self.subtitle.unwrap_or(0);
+        cx.notify();
+    }
+
+    /// The subtitles shown over the video, or none.
+    pub fn set_subtitles(&mut self, subtitles: Option<SubtitleTrack>, cx: &mut Context<Self>) {
+        self.subtitles = subtitles;
+        cx.notify();
+    }
+
+    /// Which subtitles are picked.
+    pub fn subtitle(&self) -> Option<usize> {
+        self.subtitle
+    }
+
+    fn choose_subtitles(&mut self, index: Option<usize>, cx: &mut Context<Self>) {
+        self.subtitle = index;
+        if let Some(index) = index {
+            self.last_subtitle = index;
+        } else {
+            self.subtitles = None;
+        }
+        self.menu = None;
+        cx.emit(SubtitlesChosen(index));
+        self.wake(cx);
+        cx.notify();
+    }
+
+    /// The words of the moment, `up` pixels over the bottom.
+    fn subtitle_text(&self, up: f32, window: &Window, cx: &App) -> Option<Div> {
+        let player = self.player.read(cx);
+        let words = self
+            .subtitles
+            .as_ref()?
+            .active_at(player.position())
+            .map(|cue| plain_text(&cue.text))
+            .filter(|text| !text.is_empty())
+            .collect::<Vec<_>>()
+            .join("\n");
+        if words.is_empty() {
+            return None;
+        }
+        // As large as the video asks for, so it reads the same in a small window and fullscreen.
+        let height =
+            player.shown_size.map_or(720., |(_, height)| height as f32) / window.scale_factor();
+        let text = (height * 0.045).clamp(14., 64.);
+        Some(
+            div()
+                .absolute()
+                .left(px(24.))
+                .right(px(24.))
+                .bottom(px(up))
+                .flex()
+                .justify_center()
+                .child(
+                    div()
+                        .max_w(relative(0.85))
+                        .px(px(text * 0.5))
+                        .py(px(text * 0.2))
+                        .rounded(px(text * 0.4))
+                        .bg(hsla(0., 0., 0., 0.6))
+                        .text_color(gpui::white())
+                        .text_size(px(text))
+                        .line_height(relative(1.3))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_center()
+                        // Each line by its own words: Arabic goes from the right.
+                        .unicode_bidi(gpui::UnicodeBidi::Plaintext)
+                        .child(words),
+                ),
+        )
     }
 
     /// How the controls look out of fullscreen. Compact unless told otherwise.
@@ -400,6 +529,10 @@ impl VideoControls {
             "up" => self.change_volume(0.05, cx),
             "down" => self.change_volume(-0.05, cx),
             "m" => self.toggle_mute(cx),
+            "c" if !self.subtitle_names.is_empty() => {
+                let on = self.subtitle.is_none().then_some(self.last_subtitle);
+                self.choose_subtitles(on, cx);
+            }
             "f" => self.toggle_fullscreen(window, cx),
             "escape" if window.is_fullscreen() => self.toggle_fullscreen(window, cx),
             _ => return,
@@ -507,6 +640,7 @@ impl VideoControls {
         let id = match kind {
             MenuKind::Speed => "speed",
             MenuKind::Quality => "quality",
+            MenuKind::Subtitles => "subtitles",
         };
         let open = self.menu.filter(|(open, _)| *open == kind);
         div()
@@ -545,6 +679,7 @@ impl VideoControls {
         let menu = Menu::new(match kind {
             MenuKind::Speed => "speed-menu",
             MenuKind::Quality => "quality-menu",
+            MenuKind::Subtitles => "subtitles-menu",
         })
         .look(MenuLook::Dark)
         .placement(MenuPlacement::Above)
@@ -588,6 +723,23 @@ impl VideoControls {
                             cx.notify();
                         })
                         .ok();
+                    })
+                    .checked(index == chosen)
+                }))
+            }
+            MenuKind::Subtitles => {
+                let choices = std::iter::once((None, SharedString::from("Off"))).chain(
+                    self.subtitle_names
+                        .iter()
+                        .enumerate()
+                        .map(|(index, name)| (Some(index), name.clone())),
+                );
+                let chosen = self.subtitle;
+                menu.title("Subtitles").items(choices.map(|(index, name)| {
+                    let this = this.clone();
+                    MenuItem::new(name, move |_, cx| {
+                        this.update(cx, |this, cx| this.choose_subtitles(index, cx))
+                            .ok();
                     })
                     .checked(index == chosen)
                 }))
@@ -728,6 +880,9 @@ impl VideoControls {
                     .gap(px(4.))
                     .when(!self.qualities.is_empty(), |row| {
                         row.child(self.menu_button(MenuKind::Quality, self.quality_text(), 28., cx))
+                    })
+                    .when(!self.subtitle_names.is_empty(), |row| {
+                        row.child(self.menu_button(MenuKind::Subtitles, "CC".into(), 28., cx))
                     })
                     .child(self.menu_button(MenuKind::Speed, speed_text(speed), 28., cx))
                     .child(self.fullscreen_button(18., cx)),
@@ -934,6 +1089,13 @@ impl VideoControls {
             .when(!self.qualities.is_empty(), |row| {
                 row.child(
                     self.menu_button(MenuKind::Quality, self.quality_text(), 32., cx)
+                        .bg(white(0.14))
+                        .backdrop_blur(px(20.)),
+                )
+            })
+            .when(!self.subtitle_names.is_empty(), |row| {
+                row.child(
+                    self.menu_button(MenuKind::Subtitles, "CC".into(), 32., cx)
                         .bg(white(0.14))
                         .backdrop_blur(px(20.)),
                 )
@@ -1253,6 +1415,9 @@ impl VideoControls {
                         .mb(px(-22. * (1. - cinema))),
                 )
             })
+            // Higher while the controls are there, and after them, so the cinema look's shade
+            // doesn't darken it.
+            .children(self.subtitle_text(24. + panel * (100. + 40. * cinema), window, cx))
     }
 }
 
@@ -1313,6 +1478,52 @@ pub(crate) fn clock(moment: Duration) -> String {
         format!("{hours}:{minutes:02}:{seconds:02}")
     } else {
         format!("{minutes}:{seconds:02}")
+    }
+}
+
+/// A subtitle's words without the marks for italics, colors and places: `<i>`, `{\\an8}`.
+fn plain_text(text: &str) -> String {
+    let mut plain = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(start) = rest.find(['<', '{']) {
+        let (before, mark) = rest.split_at(start);
+        plain.push_str(before);
+        let (close, is_mark) = if mark.starts_with('<') {
+            let next = mark[1..].chars().next();
+            (
+                '>',
+                next.is_some_and(|next| next == '/' || next.is_ascii_alphabetic()),
+            )
+        } else {
+            ('}', mark[1..].starts_with('\\'))
+        };
+        match mark.find(close).filter(|_| is_mark) {
+            Some(end) => rest = &mark[end + 1..],
+            None => {
+                plain.push_str(&mark[..1]);
+                rest = &mark[1..];
+            }
+        }
+    }
+    plain.push_str(rest);
+    plain.trim().to_owned()
+}
+
+#[cfg(test)]
+mod subtitle_tests {
+    use super::plain_text;
+
+    #[test]
+    fn marks_go_and_words_stay() {
+        assert_eq!(plain_text("<i>Hello</i> there"), "Hello there");
+        assert_eq!(plain_text("{\\an8}<font color=\"#fff\">Up</font>"), "Up");
+        assert_eq!(
+            plain_text("I <3 you, 1 < 2 {really}"),
+            "I <3 you, 1 < 2 {really}"
+        );
+        assert_eq!(plain_text("مرحبا\n<b>بك</b>"), "مرحبا\nبك");
+        assert_eq!(plain_text("<i>never closed"), "never closed");
+        assert_eq!(plain_text("<i never ends"), "<i never ends");
     }
 }
 

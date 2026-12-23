@@ -1,6 +1,6 @@
 waykit
 Copyright (C) 2026 Mohamed A.
-https://github.com/111citex/waykit
+https://github.com/waycollection/waykit
 
 This Source Code Form is subject to the terms of the Mozilla Public License,
 v. 2.0. If a copy of the MPL was not distributed with this file, You can
@@ -11,6 +11,11 @@ The engine directory is a modified version of gpui-ce
 b4c6e1186c8e849c162528ec11b4a5b28442da9b), and remains under the Apache
 License, version 2.0. See engine/LICENSE.md. Our changes to it are in this
 repository's history.
+
+engine/vendor/wgpu-hal is a modified version of wgpu-hal 29.0.4
+(https://github.com/gfx-rs/wgpu), under the MIT License or the Apache License,
+version 2.0. See LICENSE.MIT and LICENSE.APACHE in it. Its Vulkan backend keeps
+framebuffers, and the views of a display's pictures, from one frame to the next.
 
 The Onest font in assets/fonts/onest is Copyright 2021 The Onest Project
 Authors, under the SIL Open Font License, version 1.1. See

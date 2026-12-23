@@ -118,6 +118,12 @@ and **Wayemail**, a Gmail client.
 waykit targets Linux on Wayland. It has been tested on Hyprland; other compositors have not been
 tested. X11 is not supported.
 
+Android works too, for apps of your own: `android/` has the window, touch, the keyboard, the
+clipboard and a splash screen, and `android/apk.sh` builds an app into an APK.
+[Waylary](https://github.com/waycollection/Waylary) and the phone's side of
+[Waydrop](https://github.com/waycollection/Waydrop) are made with it. It has been tested on one
+phone, with Android 15.
+
 ## Design
 
 waykit follows Apple's [Human Interface Guidelines](https://developer.apple.com/design/human-interface-guidelines)

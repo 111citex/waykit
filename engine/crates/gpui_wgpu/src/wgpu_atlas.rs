@@ -76,7 +76,71 @@ pub(crate) struct AtlasFrame {
     textures: FxHashMap<AtlasTextureId, WgpuTextureInfo>,
 }
 
+/// Memory that pictures go through on their way to the graphics chip, used again and again. The
+/// queue's own way takes fresh memory for each, which is slow on phones: several milliseconds.
+pub(crate) struct UploadBelt {
+    device: wgpu::Device,
+    belt: wgpu::util::StagingBelt,
+}
+
+impl UploadBelt {
+    /// Less than this at once isn't worth it.
+    const LEAST: usize = 64 * 1024;
+
+    pub(crate) fn new(device: &wgpu::Device) -> Self {
+        Self { device: device.clone(), belt: wgpu::util::StagingBelt::new(device.clone(), 2 << 20) }
+    }
+
+    fn write(&mut self, encoder: &mut wgpu::CommandEncoder, upload: &PendingUpload) {
+        let (width, height) = (upload.bounds.size.width.0 as usize, upload.bounds.size.height.0 as usize);
+        let row = width * upload.bytes_per_pixel as usize;
+        let step = row.next_multiple_of(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT as usize);
+        let Some(size) = wgpu::BufferSize::new((step * height) as u64) else { return };
+        let alignment = wgpu::BufferSize::new(256).expect("256 isn't 0");
+        let slice = self.belt.allocate(size, alignment);
+        let mut memory = slice.get_mapped_range_mut();
+        if step == row {
+            memory.copy_from_slice(&upload.data[..row * height]);
+        } else {
+            for (at, line) in upload.data.chunks_exact(row).take(height).enumerate() {
+                memory.slice(at * step..at * step + row).copy_from_slice(line);
+            }
+        }
+        drop(memory);
+        encoder.copy_buffer_to_texture(
+            wgpu::TexelCopyBufferInfo { buffer: slice.buffer(), layout: wgpu::TexelCopyBufferLayout { offset: slice.offset(), bytes_per_row: Some(step as u32), rows_per_image: None } },
+            wgpu::TexelCopyTextureInfo {
+                texture: &upload.texture,
+                mip_level: 0,
+                origin: wgpu::Origin3d { x: upload.bounds.origin.x.0 as u32, y: upload.bounds.origin.y.0 as u32, z: 0 },
+                aspect: wgpu::TextureAspect::All,
+            },
+            wgpu::Extent3d { width: width as u32, height: height as u32, depth_or_array_layers: 1 },
+        );
+    }
+}
+
 impl AtlasFrame {
+    /// The same as [`Self::flush_uploads`], through `belt` if there's much.
+    pub(crate) fn flush_uploads_with(&mut self, queue: &wgpu::Queue, belt: &mut UploadBelt) {
+        #[cfg(target_os = "linux")]
+        let is_plain = self.uploads.iter().all(|upload| !matches!(upload.data, UploadBytes::Gpu { .. }));
+        #[cfg(not(target_os = "linux"))]
+        let is_plain = true;
+        if !is_plain || self.uploads.iter().map(|upload| upload.data.len()).sum::<usize>() < UploadBelt::LEAST {
+            self.flush_uploads(queue);
+            return;
+        }
+        // All of them, or a later one could go before an earlier one in the same place.
+        let mut encoder = belt.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("pictures") });
+        for upload in self.uploads.drain(..) {
+            belt.write(&mut encoder, &upload);
+        }
+        belt.belt.finish();
+        queue.submit([encoder.finish()]);
+        belt.belt.recall();
+    }
+
     /// Writes this frame's uploads to the queue. Doing it again does nothing.
     pub(crate) fn flush_uploads(&mut self, queue: &wgpu::Queue) {
         for upload in self.uploads.drain(..) {
@@ -336,6 +400,14 @@ impl PlatformAtlas for WgpuAtlas {
     }
 }
 
+/// Whether a picture gets a texture of its own, just as large as itself. On phones putting one into
+/// a larger texture costs as much as writing all of that: Adreno's driver takes that much memory
+/// for each copy.
+fn is_alone(size: Size<DevicePixels>, kind: AtlasTextureKind) -> bool {
+    const LEAST: i64 = 160 * 160;
+    cfg!(target_os = "android") && matches!(kind, AtlasTextureKind::Polychrome) && i64::from(size.width.0) * i64::from(size.height.0) >= LEAST
+}
+
 impl WgpuAtlasState {
     fn insert_tile(
         &mut self,
@@ -363,7 +435,8 @@ impl WgpuAtlasState {
         size: Size<DevicePixels>,
         texture_kind: AtlasTextureKind,
     ) -> Option<AtlasTile> {
-        {
+        let is_alone = is_alone(size, texture_kind);
+        if !is_alone {
             let textures = &mut self.storage[texture_kind];
 
             if let Some(tile) = textures
@@ -397,7 +470,7 @@ impl WgpuAtlasState {
             height: DevicePixels(max_texture_size),
         };
 
-        let size = min_size.max(&DEFAULT_ATLAS_SIZE).min(&max_atlas_size);
+        let size = if is_alone(min_size, kind) { min_size } else { min_size.max(&DEFAULT_ATLAS_SIZE).min(&max_atlas_size) };
         let format = match kind {
             AtlasTextureKind::Monochrome => wgpu::TextureFormat::R8Unorm,
             AtlasTextureKind::Subpixel | AtlasTextureKind::Polychrome => self.color_texture_format,

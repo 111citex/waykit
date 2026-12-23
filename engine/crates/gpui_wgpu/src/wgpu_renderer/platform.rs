@@ -156,6 +156,7 @@ impl WgpuRenderer {
                 return false;
             }
         };
+        super::threaded::step(1, waiting);
         WAITED.fetch_add(waiting.elapsed().as_micros() as u64, std::sync::atomic::Ordering::Relaxed);
         let view = frame
             .texture
@@ -182,7 +183,9 @@ impl WgpuRenderer {
     fn present(&self, frame: wgpu::SurfaceTexture) -> Result<(), wgpu::SurfaceTexture> {
         #[cfg(not(target_family = "wasm"))]
         if let Some(threaded) = &self.threaded {
+            let began = std::time::Instant::now();
             let presented = threaded.present(frame);
+            super::threaded::step(5, began);
             if presented.is_ok() {
                 self.note_frame_shown();
             }

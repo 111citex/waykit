@@ -566,6 +566,28 @@ fn recycle(mut frame: FramePacket, mailbox: &FrameMailbox<FramePacket>) {
     mailbox.recycle(frame);
 }
 
+/// How long the steps of a frame take, for finding out what to make faster.
+static STEPS: [std::sync::atomic::AtomicU64; 6] = [const { std::sync::atomic::AtomicU64::new(0) }; 6];
+
+pub(super) fn step(which: usize, since: Instant) {
+    STEPS[which].fetch_add(since.elapsed().as_nanos() as u64, Ordering::Relaxed);
+    static THIS: [std::sync::atomic::AtomicU64; 6] = [const { std::sync::atomic::AtomicU64::new(0) }; 6];
+    THIS[which].store(since.elapsed().as_micros() as u64, Ordering::Relaxed);
+    if which == 5 {
+        let each = [0, 1, 2, 3, 4, 5].map(|at: usize| THIS[at].swap(0, Ordering::Relaxed) as f32 / 1000.);
+        if each.iter().sum::<f32>() > 28. {
+            log::debug!("slow frame: pictures {:.1}, wait {:.1}, prepare {:.1}, encode {:.1}, submit {:.1}, present {:.1}", each[0], each[1], each[2], each[3], each[4], each[5]);
+        }
+    }
+    if which == 5 {
+        static FRAMES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        if FRAMES.fetch_add(1, Ordering::Relaxed) % 60 == 59 {
+            let each = [0, 1, 2, 3, 4, 5].map(|at: usize| STEPS[at].swap(0, Ordering::Relaxed) as f32 / 60e6);
+            log::debug!("steps: pictures {:.2}, wait {:.2}, prepare {:.2}, encode {:.2}, submit {:.2}, present {:.2}", each[0], each[1], each[2], each[3], each[4], each[5]);
+        }
+    }
+}
+
 impl WgpuRenderer {
     fn draw_packet(
         &mut self,
@@ -579,7 +601,16 @@ impl WgpuRenderer {
             return false;
         }
         // Later frames count on these even if this one isn't shown.
-        frame.atlas.flush_uploads(&self.resources().queue);
+        let began = Instant::now();
+        let (device, queue) = (self.resources().device.clone(), self.resources().queue.clone());
+        let generation = frame.device_generation;
+        // A new device needs a new one.
+        let belt = match &mut self.upload_belt {
+            Some((made, belt)) if *made == generation => belt,
+            other => &mut other.insert((generation, crate::wgpu_atlas::UploadBelt::new(&device))).1,
+        };
+        frame.atlas.flush_uploads_with(&queue, belt);
+        step(0, began);
         if frame.surface_generation != shared.surface_generation.load(Ordering::Acquire)
             || self.device_lost()
         {

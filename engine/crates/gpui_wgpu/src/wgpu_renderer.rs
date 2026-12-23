@@ -84,6 +84,9 @@ pub struct WgpuRenderer {
     atlas: Arc<WgpuAtlas>,
     /// The atlas as the frame being drawn needs it.
     frame_atlas: AtlasFrame,
+    /// For a render thread's pictures, with the device it was made for.
+    #[cfg(not(target_family = "wasm"))]
+    upload_belt: Option<(u64, crate::wgpu_atlas::UploadBelt)>,
     /// Set when frames come from another thread, which then also captures their atlas.
     #[cfg(not(target_family = "wasm"))]
     threaded: Option<threaded::ThreadedFrame>,
@@ -149,6 +152,8 @@ impl WgpuRenderer {
             target,
             atlas,
             frame_atlas: AtlasFrame::default(),
+            #[cfg(not(target_family = "wasm"))]
+            upload_belt: None,
             #[cfg(not(target_family = "wasm"))]
             threaded: None,
             frames_shown: Arc::default(),

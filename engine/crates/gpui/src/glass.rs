@@ -50,7 +50,7 @@ impl Glass {
             edge: px(20.),
             light: 0.7,
             fringe: 0.35,
-            melt: px(40.),
+            melt: px(12.),
             saturation: 1.15,
             tint: crate::rgba(0xffffff0f),
             shadow: 0.28,

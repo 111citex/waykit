@@ -22,15 +22,24 @@ pub(super) fn render_to_view(
     frame_view: &wgpu::TextureView,
     readback: Option<ReadbackCopy<'_>>,
 ) -> Option<wgpu::SubmissionIndex> {
+    let began = std::time::Instant::now();
     let Some(targets) = PreparedTargets::prepare(renderer, scene, frame_view) else {
         return None;
     };
+    super::threaded::step(2, began);
+    let began = std::time::Instant::now();
     // Prune once against the complete scene. Doing this inside each draw batch would evict a
     // texture that reappears after an intervening primitive and recreate its platform view.
     renderer.retain_surface_cache(&scene.surfaces);
 
     match FrameEncoder::new(renderer, scene, targets).encode(readback) {
-        Ok(command_buffer) => Some(renderer.resources().queue.submit([command_buffer])),
+        Ok(command_buffer) => {
+            super::threaded::step(3, began);
+            let began = std::time::Instant::now();
+            let index = renderer.resources().queue.submit([command_buffer]);
+            super::threaded::step(4, began);
+            Some(index)
+        }
         Err(DrawError::ExternalSurface) => None,
         Err(DrawError::CapacityPlanningInvariant) => {
             log::error!("frame storage exceeded its precomputed capacity");

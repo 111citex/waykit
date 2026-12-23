@@ -56,7 +56,9 @@ impl WgpuRenderer {
                 sample_count: 1,
                 dimension: wgpu::TextureDimension::D2,
                 format: self.target.format(),
-                usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+                usage: wgpu::TextureUsages::RENDER_ATTACHMENT
+                    | wgpu::TextureUsages::COPY_SRC
+                    | wgpu::TextureUsages::TEXTURE_BINDING,
                 view_formats: &[],
             });
         let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
@@ -163,6 +165,21 @@ impl WgpuHeadlessRenderer {
             renderer,
             target: None,
         })
+    }
+
+    /// What it draws with.
+    pub fn device(&self) -> &wgpu::Device {
+        &self.renderer.resources().device
+    }
+
+    /// Where its work goes.
+    pub fn queue(&self) -> &wgpu::Queue {
+        &self.renderer.resources().queue
+    }
+
+    /// What it drew last, still on the graphics card. It can be copied from and sampled.
+    pub fn texture(&self) -> Option<&wgpu::Texture> {
+        self.target.as_ref().map(|target| &target.texture)
     }
 
     fn ensure_target(&mut self, size: Size<DevicePixels>) -> anyhow::Result<()> {

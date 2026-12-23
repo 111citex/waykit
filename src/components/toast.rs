@@ -245,8 +245,8 @@ impl RenderOnce for ToastLayer {
                 let id = shown.id;
                 let icon = match shown.toast.kind {
                     ToastKind::Plain => None,
-                    ToastKind::Success => Some((SUCCESS, theme.accent)),
-                    ToastKind::Info => Some((INFO, theme.accent)),
+                    ToastKind::Success => Some((SUCCESS, theme.readable(theme.accent))),
+                    ToastKind::Info => Some((INFO, theme.readable(theme.accent))),
                     ToastKind::Warning => Some((WARNING, theme.label)),
                     ToastKind::Error => Some((ERROR, theme.red)),
                 };
@@ -290,7 +290,7 @@ impl RenderOnce for ToastLayer {
                     })
                     .child(shown.toast.text.clone())
                     .when_some(shown.toast.action.clone(), |pill, (label, action)| {
-                        let accent = theme.accent;
+                        let accent = theme.readable(theme.accent);
                         let hover = theme.control_hover;
                         pill.child(
                             div()

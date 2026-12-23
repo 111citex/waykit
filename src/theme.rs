@@ -1,8 +1,8 @@
 //! Colors, and the theme an application is using.
 
-use crate::system::{Places, SystemTheme};
-use gpui::{App, Global, Rgba, Window, rgb, rgba};
-use std::{sync::OnceLock, time::Duration};
+use crate::system::{Follower, Places, SystemTheme, mix, opaque};
+use gpui::{App, Global, Rgba, Task, Window, rgb, rgba};
+use std::sync::OnceLock;
 
 /// The colors of an application.
 #[derive(Clone, Debug, PartialEq)]
@@ -157,11 +157,25 @@ impl Theme {
         [Self::meteorite_gray(), Self::black(), Self::white()]
     }
 
+    /// `color`, for text or an icon on the window: closer to the text's own color if it could
+    /// hardly be told from what's behind it, such as a light accent on White.
+    pub fn readable(&self, color: Rgba) -> Rgba {
+        let label = opaque(self.label, self.window);
+        (0..20)
+            .map(|step| mix(color, label, step as f32 / 20.))
+            .find(|color| {
+                [self.window, self.content, self.raised]
+                    .iter()
+                    .all(|behind| contrast(*color, *behind) >= 3.)
+            })
+            .unwrap_or(label)
+    }
+
     /// Has the whole application use this theme from now on.
     pub fn apply(self, cx: &mut App) {
         cx.set_global(Active {
             theme: self,
-            follows: None,
+            _following: None,
         });
         cx.refresh_windows();
     }
@@ -169,68 +183,72 @@ impl Theme {
     /// Has the whole application use the colors of the user's GTK or Qt theme, also when they
     /// change. That's what it does to begin with, with GTK's.
     pub fn follow_system(which: SystemTheme, cx: &mut App) {
-        let places = Places::of_user();
-        let mut seen = places.fingerprint();
-        let theme = places.theme(which);
-        let generation = cx
-            .try_global::<Generation>()
-            .map_or(0, |generation| generation.0 + 1);
-        cx.set_global(Generation(generation));
-        cx.set_global(Active {
-            theme,
-            follows: Some(generation),
-        });
-        cx.refresh_windows();
-        cx.spawn(async move |cx| {
+        Self::follow(Follower::of_system(which), cx);
+    }
+
+    /// Has the whole application use the colors the user chose for all of them in
+    /// `~/.config/waykit/theme.toml`, also when they change. Without that file, or where it names
+    /// no theme, it's `default`.
+    pub fn follow_settings(default: Self, cx: &mut App) {
+        Self::follow(Follower::of_file(default), cx);
+    }
+
+    pub(crate) fn follow(mut follower: Follower, cx: &mut App) {
+        let theme = follower.theme();
+        let following = cx.spawn(async move |cx| {
             loop {
-                cx.background_executor().timer(LOOK_EVERY).await;
-                let (places, last) = (places.clone(), seen.clone());
-                let changed = cx
-                    .background_executor()
+                let executor = cx.background_executor().clone();
+                follower.changed(&executor).await;
+                let theme;
+                (follower, theme) = executor
                     .spawn(async move {
-                        let now = places.fingerprint();
-                        (now != last).then(|| (now, places.theme(which)))
+                        let theme = follower.theme();
+                        (follower, theme)
                     })
                     .await;
-                let goes_on = cx.update(|cx| {
-                    let follows = cx
-                        .try_global::<Active>()
-                        .is_some_and(|active| active.follows == Some(generation));
-                    if follows && let Some((now, theme)) = changed {
-                        seen = now;
-                        if cx.theme() != theme {
-                            cx.set_global(Active {
-                                theme,
-                                follows: Some(generation),
-                            });
-                            cx.refresh_windows();
-                        }
+                cx.update(|cx| {
+                    if cx.theme() != theme {
+                        cx.global_mut::<Active>().theme = theme;
+                        cx.refresh_windows();
                     }
-                    follows
                 });
-                if !goes_on {
-                    break;
-                }
             }
-        })
-        .detach();
+        });
+        cx.set_global(Active {
+            theme,
+            _following: Some(following),
+        });
+        cx.refresh_windows();
     }
 }
 
-/// How often the user's settings are looked at for changes.
-const LOOK_EVERY: Duration = Duration::from_secs(1);
+macro_rules! colors {
+    ($($name:ident)*) => {
+        impl Theme {
+            /// The color of that name.
+            pub(crate) fn color_mut(&mut self, name: &str) -> Option<&mut Rgba> {
+                match name {
+                    $(stringify!($name) => Some(&mut self.$name),)*
+                    _ => None,
+                }
+            }
+        }
+    };
+}
+
+colors! {
+    window content raised control control_hover control_active label secondary_label tertiary_label
+    separator accent accent_hover accent_active on_accent selection glass red destructive
+    destructive_hover destructive_active on_destructive scroll_thumb scroll_thumb_active
+}
 
 struct Active {
     theme: Theme,
-    /// Which call to follow the system this is of, if any.
-    follows: Option<usize>,
+    /// Follows what the theme comes from, until another one is applied.
+    _following: Option<Task<()>>,
 }
 
 impl Global for Active {}
-
-struct Generation(usize);
-
-impl Global for Generation {}
 
 /// Gets the theme in use.
 pub trait ActiveTheme {
@@ -313,6 +331,24 @@ mod tests {
             let accent = contrast(theme.on_accent, theme.accent);
             assert!(accent >= 3., "{} accent {accent}", theme.name);
         }
+    }
+
+    #[test]
+    fn colors_that_can_hardly_be_told_from_the_window_are_changed() {
+        let (yellow, navy) = (rgb(0xffd60a), rgb(0x101840));
+        for theme in Theme::all() {
+            for color in [yellow, navy, theme.accent, theme.window] {
+                for behind in [theme.window, theme.content, theme.raised] {
+                    assert!(contrast(theme.readable(color), behind) >= 3.);
+                }
+            }
+        }
+        // What can be read already stays as it is.
+        let black = Theme::black();
+        for color in [yellow, black.accent, black.accent_hover, black.red] {
+            assert_eq!(black.readable(color), color);
+        }
+        assert_eq!(Theme::white().readable(navy), navy);
     }
 
     #[test]

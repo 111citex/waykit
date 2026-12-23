@@ -19,7 +19,7 @@ pub(super) fn rgba(red: f32, green: f32, blue: f32, alpha: f32) -> Rgba {
 }
 
 /// A color between two, `part` of the way to `b`.
-pub(super) fn mix(a: Rgba, b: Rgba, part: f32) -> Rgba {
+pub(crate) fn mix(a: Rgba, b: Rgba, part: f32) -> Rgba {
     let part = part.clamp(0., 1.);
     let between = |a: f32, b: f32| a + (b - a) * part;
     rgba(

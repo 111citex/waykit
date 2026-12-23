@@ -192,7 +192,7 @@ impl RenderOnce for Button {
             ButtonStyle::Plain => {
                 let mut clear = theme.control;
                 clear.alpha = 0.;
-                (clear, clear, theme.control, theme.accent)
+                (clear, clear, theme.control, theme.readable(theme.accent))
             }
         };
         let glass = self.style == ButtonStyle::Standard && self.surface == Surface::Glass;

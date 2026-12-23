@@ -19,6 +19,7 @@ default, and fit in with the rest of the desktop. It is built on
 - [Goals](#goals)
 - [Status](#status)
 - [Example](#example)
+- [Colors](#colors)
 - [Performance](#performance)
 - [Roadmap](#roadmap)
 - [Platform support](#platform-support)
@@ -72,6 +73,7 @@ default, and fit in with the rest of the desktop. It is built on
 | | Sliders, steppers, text areas, alerts, toasts and video controls | In progress |
 | Theming | Meteorite Gray, Black, and White, switchable while running | Working |
 | | Following GTK and Qt colors, including when they change | Working |
+| | One file with the colors for every app, followed while they run ([Colors](#colors)) | Working |
 | Media | Video and sound playback (`video` feature, on by default) | Working |
 | | Video controls in two looks, with preview images while seeking, and fullscreen | Working |
 | | Video drawn straight from the decoder's GPU memory, without copies (Linux, where the decoder can share it) | In progress |
@@ -91,6 +93,34 @@ div()
     .text_selectable(true)
     .children(messages)
 ```
+
+## Colors
+
+An application can let the user choose its colors, together with those of every other one that
+does:
+
+```rust
+Theme::follow_settings(Theme::black(), cx);
+```
+
+They are in `~/.config/waykit/theme.toml` (or in `$XDG_CONFIG_HOME/waykit`):
+
+```toml
+theme = "gtk"        # or "qt", "black", "gray", "white"
+accent = "#5fe3d6"   # optional
+
+[colors]             # optional: single colors, by their names in `Theme`
+window = "#101418"
+```
+
+- Without the file, or without `theme` in it, an application keeps its own default.
+- Open applications follow when the file changes. With `gtk` and `qt`, they also follow the
+  system's theme when that changes.
+- The accent works with every theme. Text on it turns black or white, whichever can be read. An
+  accent that is hard to see on the window is changed a little where it colors text or an icon.
+- Colors under `[colors]` are used as they are, so whether text can be read on them is up to you.
+- If something in the file is wrong, the colors stay as they were, and the application says what
+  is wrong in one line on its standard error.
 
 ## Performance
 

@@ -6755,8 +6755,11 @@ dependencies = [
  "gpui_ce_elements",
  "gpui_ce_platform",
  "palette",
+ "rustix 1.1.6",
  "serde_json",
+ "smol",
  "tempfile",
+ "toml",
 ]
 
 [[package]]

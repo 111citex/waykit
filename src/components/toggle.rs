@@ -2,7 +2,7 @@
 //! describes them.
 
 use super::ButtonSize;
-use crate::theme::ActiveTheme as _;
+use crate::theme::{ActiveTheme as _, contrast};
 use gpui::{
     App, BoxShadow, ClickEvent, ElementId, FocusHandle, IntoElement, MotionDurationExt as _,
     RenderOnce, SharedString, Window, div, ease_in_out, prelude::*, px, svg,
@@ -91,6 +91,12 @@ impl RenderOnce for Toggle {
         let inset = 2.;
         let knob = height - inset * 2.;
         let (on_color, off_color) = (theme.accent, theme.control_active);
+        // White, unless the accent is as well.
+        let on_knob = if contrast(gpui::rgb(0xffffff), on_color) >= 1.3 {
+            gpui::rgb(0xffffff)
+        } else {
+            theme.on_accent
+        };
         let ring = focus_ring(cx);
         let mut knob_shadow = gpui::black();
         knob_shadow.alpha = 0.25;
@@ -122,7 +128,7 @@ impl RenderOnce for Toggle {
                             .left(px(if on { width - knob - inset } else { inset }))
                             .size(px(knob))
                             .rounded_full()
-                            .bg(gpui::white())
+                            .bg(if on { on_knob } else { gpui::rgb(0xffffff) })
                             .shadow(vec![
                                 BoxShadow::new(px(0.), px(1.), knob_shadow).blur_radius(px(2.)),
                             ])

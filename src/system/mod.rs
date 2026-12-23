@@ -2,10 +2,13 @@
 
 mod css;
 mod gresource;
+mod settings;
 
 use crate::theme::{Theme, contrast};
-use css::{Colors, hex_color, mix, rgba};
+pub(crate) use css::mix;
+use css::{Colors, hex_color, rgba};
 use gpui::Rgba;
+pub(crate) use settings::Follower;
 use std::{
     collections::HashMap,
     env, fs,
@@ -334,7 +337,7 @@ fn ini(path: &Path) -> HashMap<String, String> {
     values
 }
 
-fn opaque(color: Rgba, behind: Rgba) -> Rgba {
+pub(crate) fn opaque(color: Rgba, behind: Rgba) -> Rgba {
     let mut mixed = mix(behind, color, color.alpha);
     mixed.alpha = 1.;
     mixed

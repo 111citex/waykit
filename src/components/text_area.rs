@@ -200,6 +200,25 @@ impl TextArea {
         });
     }
 
+    /// The selected text's place, in bytes: empty, at the caret, if none is.
+    pub fn selection(&self, window: &mut Window, cx: &mut App) -> std::ops::Range<usize> {
+        self.state.update(cx, |state, cx| {
+            let range = state.selected_text_range(true, window, cx).map_or(0..0, |selection| selection.range);
+            let bytes = |utf16: usize| {
+                let mut left = utf16;
+                let text = state.as_str();
+                text.char_indices()
+                    .find(|(_, letter)| {
+                        let here = left == 0;
+                        left = left.saturating_sub(letter.len_utf16());
+                        here
+                    })
+                    .map_or(text.len(), |(at, _)| at)
+            };
+            bytes(range.start.min(range.end))..bytes(range.start.max(range.end))
+        })
+    }
+
     /// Empties it.
     pub fn clear(&self, cx: &mut App) {
         self.set_text("", cx);
@@ -447,6 +466,28 @@ mod tests {
 
     fn text(area: &Entity<TextArea>, cx: &mut VisualTestContext) -> String {
         cx.update(|_, cx| area.read(cx).text(cx))
+    }
+
+    #[gpui::test]
+    fn the_selection_is_what_was_selected(cx: &mut TestAppContext) {
+        let (page, cx) = open(cx, |field| field, |field| field);
+        let field = page.read_with(cx, |page, _| page.first.clone());
+        // Letters of one to four bytes, and one that's two in UTF-16.
+        let text = "a\u{e9}\u{645}\u{1f427}b";
+        cx.update(|_, cx| field.update(cx, |field, cx| field.set_text(text, cx)));
+        let places: Vec<_> = text.char_indices().map(|(at, _)| at).chain([text.len()]).collect();
+        for &from in &places {
+            for &to in &places {
+                let selected = cx.update(|window, cx| {
+                    field.update(cx, |field, cx| {
+                        field.select_range(from, to, cx);
+                        field.selection(window, cx)
+                    })
+                });
+                // Also when it was selected backwards.
+                assert_eq!(selected, from.min(to)..from.max(to), "from {from} to {to}");
+            }
+        }
     }
 
     #[gpui::test]
